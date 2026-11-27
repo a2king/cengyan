@@ -61,6 +61,27 @@ class ComputeGqlStandardTest {
             assertEquals("甲", inserted.path("rows").get(0).get(0).asText(), inserted.toString());
             assertEquals(0.6, inserted.path("rows").get(0).get(1).asDouble(), 1e-9);
 
+            JsonNode shareholders = call(writer, reader, query(token, "企业", """
+                    MATCH p = (s:公司)-[:持股]->{1,7}(t:公司) WHERE id(s) = 'a'
+                    LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * coalesce(CAST(rel.比例 AS DOUBLE), 0.0))
+                    RETURN id(t) AS shareholder, sum(w) AS share GROUP BY shareholder FILTER share > 0.5
+                    NEXT RETURN COUNT(*) AS total"""));
+            ok(shareholders);
+            assertEquals(JSON.readTree("[[1]]"), shareholders.path("rows"), shareholders.toString());
+
+            String prune = """
+                    MATCH p = TRAIL (s:公司)-[e:持股]->{0,7}(t:公司)
+                    WHERE id(s) = 'a' AND e[0].比例 > 0.5 AND (e[1] IS NULL OR e[1].比例 > 0.8)
+                    LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * rel.比例)
+                    RETURN id(t) AS shareholder, sum(w) AS share GROUP BY shareholder FILTER share >= 0.5
+                    """;
+            JsonNode matched = call(writer, reader, query(token, "企业", prune));
+            ok(matched);
+            assertEquals(JSON.readTree("[[\"b\", 0.6]]"), matched.path("rows"));
+            JsonNode pruned = call(writer, reader, query(token, "企业", prune.replace("e[0].比例 > 0.5", "e[0].比例 > 0.6")));
+            ok(pruned);
+            assertTrue(pruned.path("rows").isEmpty(), pruned.toString());
+
             ObjectNode update = query(token, "企业", "MATCH (a:公司 {id: 'a'}) SET a.注册资本 = 100.0 REMOVE a.备注 RETURN a.注册资本 AS 资本, a.备注 AS 备注");
             JsonNode updated = call(writer, reader, update);
             ok(updated);

@@ -1,6 +1,8 @@
 package io.cengyan.query;
 
 import com.google.protobuf.ByteString;
+import io.cengyan.CengyanException;
+import io.cengyan.ErrorCode;
 import io.cengyan.distributed.ClusterException;
 import io.cengyan.distributed.EntityCodec;
 import io.cengyan.distributed.TransactionEngine;
@@ -18,9 +20,13 @@ final class SpillPathQuery {
     private static final int BATCH = 128;
     private static final int PATH_LIMIT = 100_000;
 
-    record Plan(Stmt.NodePat start, Stmt.NodePat end, Stmt.EdgePat edge, Expr id, int min, int max,
-                String weight, Stmt.Tail tail) {
-        boolean countOnly() { return weight == null; }
+    enum Output { START, START_ID, END, END_ID, NODES, EDGES, SUM, COUNT }
+    record Weight(String property, boolean castToDouble) {}
+    record Column(String name, Output output) {}
+    record Order(Output output, boolean descending) {}
+    record Plan(Stmt.NodePat start, Stmt.NodePat end, Stmt.EdgePat edge, HopPruning.Shape where, int min, int max,
+                Weight weight, Stmt.Tail tail, List<Column> columns, List<Order> order, boolean pathCount) {
+        boolean returns(Output output) { return columns.stream().anyMatch(column -> column.output() == output); }
     }
 
     static Plan plan(Stmt.Select select) {
@@ -37,48 +43,87 @@ final class SpillPathQuery {
         var start = from.node();
         var end = to.node();
         var edge = link.edge();
-        if (start.variable() == null || end.variable() == null || start.variable().equals(end.variable())
+        if (start.variable() == null || start.variable().equals(end.variable())
                 || !simpleNode(start) || !simpleNode(end) || edge.typeName() == null
                 || edge.direction() == Stmt.EdgePat.Direction.ANY || edge.where() != null
                 || !edge.properties().isEmpty() || edge.rank() != null
                 || edge.variable() != null && (edge.variable().equals(start.variable()) || edge.variable().equals(end.variable()))
                 || pattern.pathVariable() != null && (pattern.pathVariable().equals(start.variable())
                     || pattern.pathVariable().equals(end.variable()) || pattern.pathVariable().equals(edge.variable()))) return null;
-        Expr id = fixedId(match.where(), start.variable());
+        var where = HopPruning.analyze(match.where(), start.variable(), edge.variable());
         int min = edge.minHop() == null ? 1 : edge.minHop();
         int max = edge.maxHop() == null ? 1 : edge.maxHop();
-        if (id == null || min < 0 || max < min || max > 32) return null;
-        var items = tail.items();
-        if (select.clauses().size() == 1 && items.size() == 1 && countStar(items.getFirst().expr())
-                && tail.groupBy().isEmpty() && tail.postFilter() == null && tail.orderBy().isEmpty()
-                && tail.skip() == null && tail.limit() == null) {
-            return new Plan(start, end, edge, id, min, max, null, tail);
+        if (where == null || min < 0 || max < min || max > 32) return null;
+        var count = plainCount(select);
+        if (select.clauses().size() == 1 && count != null) {
+            return new Plan(start, end, edge, where, min, max, null, tail, List.of(count), List.of(), true);
         }
-        if (select.clauses().size() != 2 || !(select.clauses().get(1) instanceof Stmt.Clause.Let let)
-                || pattern.pathVariable() == null || items.size() != 5
-                || let.name().equals(start.variable()) || let.name().equals(end.variable()) || let.name().equals(pattern.pathVariable())
-                || !variable(items.get(0).expr(), start.variable()) || !variable(items.get(1).expr(), end.variable())
-                || !collect(items.get(2).expr(), "nodes", pattern.pathVariable())
-                || !collect(items.get(3).expr(), "relationships", pattern.pathVariable())
-                || !call(items.get(4).expr(), "sum", let.name())
-                || items.get(4).alias() == null || tail.orderBy().size() > 1
-                || !tail.orderBy().isEmpty() && !variable(tail.orderBy().getFirst().expr(), items.get(4).alias())
-                || tail.limit() != null && !constant(tail.limit()) || tail.skip() != null && !constant(tail.skip())) return null;
-        if (tail.postFilter() != null && !scoreFilter(tail.postFilter(), items.get(4).alias())) return null;
-        String weight = weight(let.value(), pattern.pathVariable());
-        return weight == null ? null : new Plan(start, end, edge, id, min, max, weight, tail);
+        if (end.variable() == null) return null;
+        String path = pattern.pathVariable();
+        Stmt.Clause.Let let = null;
+        Weight weight = null;
+        if (select.clauses().size() > 1) {
+            if (select.clauses().size() != 2 || !(select.clauses().get(1) instanceof Stmt.Clause.Let binding)
+                    || path == null || binding.name().equals(start.variable()) || binding.name().equals(end.variable())
+                    || binding.name().equals(path) || binding.name().equals(edge.variable())) return null;
+            let = binding;
+            weight = weight(let.value(), path);
+            if (weight == null) return null;
+        }
+        if (tail.limit() != null && !constant(tail.limit()) || tail.skip() != null && !constant(tail.skip())) return null;
+        var columns = new ArrayList<Column>();
+        var aliases = new HashMap<String, Output>();
+        var outputs = EnumSet.noneOf(Output.class);
+        for (var item : tail.items()) {
+            Output output = output(item.expr(), start.variable(), end.variable(), path, let == null ? null : let.name());
+            String name = columnName(item);
+            if (output == null || aliases.putIfAbsent(name, output) != null) return null;
+            columns.add(new Column(name, output));
+            outputs.add(output);
+        }
+        if ((!outputs.contains(Output.END) && !outputs.contains(Output.END_ID))
+                || (weight != null && !outputs.contains(Output.SUM))
+                || Collections.disjoint(outputs, EnumSet.of(Output.SUM, Output.COUNT, Output.NODES, Output.EDGES))
+                || !RemoteQueryEngine.groupsMatch(tail.items(), tail.groupBy())) return null;
+        if (tail.postFilter() != null && !groupFilter(tail.postFilter(), aliases)) return null;
+        var order = new ArrayList<Order>();
+        for (var sort : tail.orderBy()) {
+            Output key = null;
+            for (int i = 0; i < tail.items().size(); i++) {
+                if (tail.items().get(i).expr().equals(sort.expr())) { key = columns.get(i).output(); break; }
+            }
+            if (key == null && sort.expr() instanceof Expr.Variable v) key = aliases.get(v.name());
+            if (!scalarGroup(key)) return null;
+            order.add(new Order(key, sort.descending()));
+        }
+        return new Plan(start, end, edge, where, min, max, weight, tail, List.copyOf(columns), List.copyOf(order), false);
+    }
+
+    static Column plainCount(Stmt statement) {
+        if (!(statement instanceof Stmt.Select select)) return null;
+        var tail = select.tail();
+        if (tail == null || tail.distinct() || tail.star() || tail.finish() || tail.items().size() != 1
+                || !tail.groupBy().isEmpty() || tail.postFilter() != null || !tail.orderBy().isEmpty()
+                || tail.skip() != null || tail.limit() != null || !countStar(tail.items().getFirst().expr())) return null;
+        return new Column(columnName(tail.items().getFirst()), Output.COUNT);
+    }
+
+    private static String columnName(Stmt.Item item) { return item.alias() == null ? item.text() : item.alias(); }
+
+    private static Output output(Expr expr, String start, String end, String path, String weight) {
+        if (variable(expr, start)) return Output.START;
+        if (call(expr, "id", start)) return Output.START_ID;
+        if (variable(expr, end)) return Output.END;
+        if (call(expr, "id", end)) return Output.END_ID;
+        if (path != null && collect(expr, "nodes", path)) return Output.NODES;
+        if (path != null && collect(expr, "relationships", path)) return Output.EDGES;
+        if (weight != null && call(expr, "sum", weight)) return Output.SUM;
+        return countStar(expr) ? Output.COUNT : null;
     }
 
     private static boolean simpleNode(Stmt.NodePat node) {
         return node.where() == null && node.properties().isEmpty()
                 && (node.label() == null || node.label() instanceof Stmt.Label.One);
-    }
-
-    private static Expr fixedId(Expr where, String name) {
-        if (!(where instanceof Expr.Binary pair) || !pair.op().equals("=")) return null;
-        if (call(pair.left(), "id", name) && constant(pair.right())) return pair.right();
-        if (call(pair.right(), "id", name) && constant(pair.left())) return pair.left();
-        return null;
     }
 
     private static boolean constant(Expr expr) { return expr instanceof Expr.Literal || expr instanceof Expr.Param; }
@@ -96,31 +141,45 @@ final class SpillPathQuery {
         return expr instanceof Expr.Call fn && fn.name().equalsIgnoreCase("collect_list") && fn.args().size() == 1
                 && call(fn.args().getFirst(), name, path);
     }
-    private static boolean scoreFilter(Expr expr, String alias) {
-        return expr instanceof Expr.Binary compare && Set.of("=", "<", ">", "<=", ">=", "<>", "!=").contains(compare.op())
-                && (variable(compare.left(), alias) && constant(compare.right())
-                    || variable(compare.right(), alias) && constant(compare.left()));
+    private static boolean scalarGroup(Output output) {
+        return output == Output.SUM || output == Output.COUNT || output == Output.START_ID || output == Output.END_ID;
     }
-    private static String weight(Expr expr, String path) {
+
+    private static boolean groupFilter(Expr expr, Map<String, Output> aliases) {
+        if (!(expr instanceof Expr.Binary compare)) return false;
+        if (compare.op().equals("AND") || compare.op().equals("OR")) {
+            return groupFilter(compare.left(), aliases) && groupFilter(compare.right(), aliases);
+        }
+        return Set.of("=", "<", ">", "<=", ">=", "<>").contains(compare.op())
+                && (compare.left() instanceof Expr.Variable v && scalarGroup(aliases.get(v.name())) && constant(compare.right())
+                    || compare.right() instanceof Expr.Variable right && scalarGroup(aliases.get(right.name())) && constant(compare.left()));
+    }
+
+    private static Weight weight(Expr expr, String path) {
         if (!(expr instanceof Expr.Reduce reduce) || !call(reduce.collection(), "relationships", path)
                 || !(reduce.initial() instanceof Expr.Literal start) || !(start.value() instanceof Double first) || first != 1
                 || !(reduce.body() instanceof Expr.Binary product) || !product.op().equals("*")
                 || !variable(product.left(), reduce.accumulator()) || !(product.right() instanceof Expr.Call coalesce)
                 || !coalesce.name().equalsIgnoreCase("coalesce") || coalesce.args().size() != 2
-                || !(coalesce.args().getFirst() instanceof Expr.Prop property) || !property.variable().equals(reduce.item())
                 || !(coalesce.args().getLast() instanceof Expr.Literal fallback) || !(fallback.value() instanceof Double zero)
                 || zero != 0) return null;
-        return property.field();
+        Expr input = coalesce.args().getFirst();
+        boolean castToDouble = input instanceof Expr.Cast cast && cast.type().equalsIgnoreCase("DOUBLE");
+        if (castToDouble) input = ((Expr.Cast) input).value();
+        return input instanceof Expr.Prop property && property.variable().equals(reduce.item())
+                ? new Weight(property.field(), castToDouble) : null;
     }
 
-    private record State(long[] chain, double score) {}
-    private record Match(ByteString key, long end, long sequence, double score, long path) {}
-    private record Group(long end, long first, long sequence, double score, int count) {}
+    // 链的最后一项是当前顶点。前面的引用仅在输出需要节点或边明细时保留。
+    private record State(long[] chain, double score, boolean invalidWeight) {}
+    private record Match(ByteString key, long end, long sequence, double score, long path, long paths) {}
+    private record Group(Value id, long end, long first, long sequence, double score, long paths) {}
+    private record Details(Store paths, Store offsets, boolean nodes, boolean edges) {}
 
     private static final SpillSorter.Codec<Match> MATCH = new SpillSorter.Codec<>() {
         @Override public Match read(DataInputStream in) throws IOException {
             var key = ByteString.copyFrom(readBytes(in));
-            return new Match(key, in.readLong(), in.readLong(), in.readDouble(), in.readLong());
+            return new Match(key, in.readLong(), in.readLong(), in.readDouble(), in.readLong(), in.readLong());
         }
         @Override public void write(DataOutputStream out, Match value) throws IOException {
             out.writeInt(value.key().size());
@@ -129,18 +188,22 @@ final class SpillPathQuery {
             out.writeLong(value.sequence());
             out.writeDouble(value.score());
             out.writeLong(value.path());
+            out.writeLong(value.paths());
         }
     };
     private static final SpillSorter.Codec<Group> GROUP = new SpillSorter.Codec<>() {
         @Override public Group read(DataInputStream in) throws IOException {
-            return new Group(in.readLong(), in.readLong(), in.readLong(), in.readDouble(), in.readInt());
+            var id = Value.parseFrom(readBytes(in));
+            return new Group(id, in.readLong(), in.readLong(), in.readLong(), in.readDouble(), in.readLong());
         }
         @Override public void write(DataOutputStream out, Group value) throws IOException {
+            out.writeInt(value.id().getSerializedSize());
+            out.write(value.id().toByteArray());
             out.writeLong(value.end());
             out.writeLong(value.first());
             out.writeLong(value.sequence());
             out.writeDouble(value.score());
-            out.writeInt(value.count());
+            out.writeLong(value.paths());
         }
     };
 
@@ -163,38 +226,68 @@ final class SpillPathQuery {
         this.body = body;
     }
 
-    QueryResult execute(Plan plan, ExprEval eval, Path directory, long disk) {
-        var columns = plan.tail().items().stream().map(item -> item.alias() == null ? item.text() : item.alias()).toList();
-        Value id = EntityCodec.value(eval.eval(plan.id()));
-        var start = reads.node(graph, type(plan.start()), id, scope);
-        if (start == null) return new QueryResult(columns, plan.countOnly() ? List.of(List.of(0L)) : List.of(), 0);
-        if (plan.countOnly()) return new QueryResult(columns, List.of(List.of(count(plan, start))), 0);
-        try (var workspace = new SpillWorkspace(directory, disk);
-             var entities = new Store(workspace);
-             var details = new Store(workspace);
-             var offsets = new Store(workspace)) {
-            var sorter = new SpillSorter<>(workspace, MATCH,
-                    Comparator.comparing(Match::key, ByteString.unsignedLexicographicalComparator())
-                            .thenComparingLong(Match::sequence), memory / 8, check);
-            long root = entities.add(start.toByteArray());
-            enumerate(plan, start, root, workspace, entities, details, sorter);
-            return new QueryResult(columns, results(plan, eval, workspace, entities, details, offsets, sorter, root), 0);
+    QueryResult execute(Plan plan, HopPruning pruning, ExprEval eval, Path directory, long disk, Column countResult) {
+        var columns = countResult == null ? plan.columns().stream().map(Column::name).toList() : List.of(countResult.name());
+        Object id = eval.eval(plan.where().startId());
+        var start = id == null ? null : reads.node(graph, type(plan.start()), EntityCodec.value(id), scope);
+        if (start == null) return new QueryResult(columns, plan.pathCount() || countResult != null ? countRow(0) : List.of(), 0);
+        try {
+            if (plan.pathCount()) {
+                long[] paths = {0};
+                countByDepth(plan, pruning, start, (end, count) -> paths[0] = Math.addExact(paths[0], count));
+                return new QueryResult(columns, countRow(paths[0]), 0);
+            }
+            return new QueryResult(columns, group(plan, pruning, start, eval, directory, disk, countResult != null), 0);
         } catch (IOException ex) {
             throw new ClusterException("QUERY_TEMP_IO", "查询落盘读写失败：" + ex.getMessage(), ex);
         }
     }
 
-    private long count(Plan p, Entity start) {
+    private List<List<Object>> group(Plan plan, HopPruning pruning, Entity start, ExprEval eval, Path directory, long disk,
+                                     boolean countGroups) throws IOException {
+        boolean nodes = !countGroups && plan.returns(Output.NODES);
+        boolean edges = !countGroups && plan.returns(Output.EDGES);
+        boolean keepEnd = !countGroups && plan.returns(Output.END);
+        try (var workspace = new SpillWorkspace(directory, disk);
+             var entities = new Store(workspace);
+             var paths = nodes || edges ? new Store(workspace) : null;
+             var offsets = nodes || edges ? new Store(workspace) : null) {
+            var details = new Details(paths, offsets, nodes, edges);
+            var sorter = new SpillSorter<>(workspace, MATCH,
+                    Comparator.comparing(Match::key, ByteString.unsignedLexicographicalComparator())
+                            .thenComparingLong(Match::sequence), memory / 8, check);
+            if (plan.weight() == null && paths == null) {
+                var refs = new Cache<Entity, Long>(memory / 12);
+                long[] sequence = {0};
+                countByDepth(plan, pruning, start, (end, count) -> {
+                    long offset = keepEnd ? ref(end, refs, entities, false) : 0;
+                    addMatch(sorter, end, offset, sequence[0]++, 0, 0, count);
+                });
+            } else {
+                enumerate(plan, pruning, start, workspace, entities, details, sorter, nodes || keepEnd);
+            }
+            return results(plan, start, eval, workspace, entities, details, sorter, countGroups);
+        }
+    }
+
+    private static List<List<Object>> countRow(long count) { return List.of(List.of(count)); }
+
+    @FunctionalInterface
+    private interface CountVisitor { void accept(Entity end, long count) throws IOException; }
+
+    private void countByDepth(Plan p, HopPruning pruning, Entity start, CountVisitor visitor) throws IOException {
+        int minimum = pruning.minimum(p.min());
+        if (minimum > p.max()) return;
         var cache = new Lookup(p);
         cache.nodes.put(start.getId(), start, size(start));
         Map<Value, Long> frontier = Map.of(start.getId(), 1L);
         long frontierBytes = countEntryBytes(start.getId());
-        long count = p.min() == 0 && accepts(p, start) ? 1 : 0;
+        if (minimum == 0 && accepts(p, start)) visitor.accept(start, 1);
         for (int hop = 1; hop <= p.max() && !frontier.isEmpty(); hop++) {
             var next = new LinkedHashMap<Value, Long>();
             long nextBytes = 0;
             for (var batch : batches(frontier.keySet())) {
-                var adjacency = cache.edges(batch);
+                var adjacency = cache.edges(batch, pruning, hop - 1);
                 for (Value vertex : batch) {
                     check.run();
                     for (Entity edge : adjacency.get(vertex)) {
@@ -216,27 +309,28 @@ final class SpillPathQuery {
                     if (node == null) {
                         next.remove(id);
                         nextBytes -= countEntryBytes(id);
-                    } else if (hop >= p.min() && accepts(p, node)) count = Math.addExact(count, next.get(id));
+                    } else if (hop >= minimum && accepts(p, node)) visitor.accept(node, next.get(id));
                 }
             }
             frontier = next;
             frontierBytes = nextBytes;
         }
-        return count;
     }
 
     private static long countEntryBytes(Value id) { return 160L + id.getSerializedSize() * 3L; }
 
-    private void enumerate(Plan p, Entity start, long root, SpillWorkspace workspace, Store entities, Store details,
-                           SpillSorter<Match> sorter) throws IOException {
+    private void enumerate(Plan p, HopPruning pruning, Entity start, SpillWorkspace workspace, Store entities, Details details,
+                           SpillSorter<Match> sorter, boolean keepVertices) throws IOException {
+        int minimum = pruning.minimum(p.min());
+        if (minimum > p.max()) return;
         var lookup = new Lookup(p);
         var refs = new Cache<Entity, Long>(memory / 12);
         var decoded = new Cache<Long, Entity>(memory / 12);
         lookup.nodes.put(start.getId(), start, size(start));
-        refs.put(start, root, size(start));
+        long root = ref(start, refs, entities, !keepVertices);
         decoded.put(root, start, size(start));
         Path frontier = workspace.file();
-        try (var out = workspace.output(frontier)) { writeState(out, new State(new long[]{root}, 1)); }
+        try (var out = workspace.output(frontier)) { writeState(out, new State(new long[]{root}, 1, false)); }
         long sequence = 0;
         for (int depth = 0; depth <= p.max(); depth++) {
             Path next = depth < p.max() ? workspace.file() : null;
@@ -260,7 +354,7 @@ final class SpillPathQuery {
                         keys.add(end.getId());
                     }
                     guard(vertices.stream().mapToLong(SpillPathQuery::size).sum());
-                    var adjacency = output == null ? Map.<Value,List<Entity>>of() : lookup.edges(keys);
+                    var adjacency = output == null ? Map.<Value,List<Entity>>of() : lookup.edges(keys, pruning, depth);
                     var targetIds = new LinkedHashSet<Value>();
                     adjacency.forEach((vertex, edges) -> {
                         for (Entity edge : edges) targetIds.add(endpoint(edge, vertex));
@@ -270,21 +364,26 @@ final class SpillPathQuery {
                         var state = states.get(i);
                         var end = vertices.get(i);
                         long endRef = state.chain()[state.chain().length - 1];
-                        if (depth >= p.min() && accepts(p, end)) {
+                        if (depth >= minimum && accepts(p, end)) {
                             if (sequence == PATH_LIMIT) throw new ClusterException("PATH_LIMIT_EXCEEDED", "路径数量超过安全上限");
-                            long detail = details.add(encodeState(state));
-                            var key = end.getId().toByteString();
-                            sorter.add(new Match(key, endRef, sequence++, state.score(), detail), 128L + key.size());
+                            if (state.invalidWeight()) throw weightError(p.weight());
+                            long path = details.paths() == null ? 0 : details.paths().add(encodeState(state));
+                            addMatch(sorter, end, endRef, sequence++, state.score(), path, 1);
                         }
                         if (output == null) continue;
                         for (Entity edge : adjacency.get(end.getId())) {
                             Entity target = found.get(endpoint(edge, end.getId()));
                             if (target == null) continue;
-                            long[] chain = Arrays.copyOf(state.chain(), state.chain().length + 2);
-                            chain[chain.length - 2] = ref(edge, refs, entities);
-                            chain[chain.length - 1] = ref(target, refs, entities);
-                            double score = state.score() * weight(edge, p.weight());
-                            writeState(output, new State(chain, score));
+                            long targetRef = ref(target, refs, entities, !keepVertices);
+                            long edgeRef = details.edges() ? ref(edge, refs, entities, false) : 0;
+                            long[] chain = extend(state, details, targetRef, edgeRef);
+                            double score = state.score();
+                            boolean invalid = state.invalidWeight();
+                            if (p.weight() != null && !invalid) {
+                                try { score *= weight(edge, p.weight()); }
+                                catch (CengyanException ex) { invalid = true; }
+                            }
+                            writeState(output, new State(chain, score, invalid));
                             if (++continued > 1_000_000) throw new ClusterException("PATH_LIMIT_EXCEEDED", "路径展开中间状态超过安全上限");
                         }
                     }
@@ -297,45 +396,70 @@ final class SpillPathQuery {
         }
     }
 
-    private static long ref(Entity entity, Cache<Entity, Long> refs, Store entities) throws IOException {
+    private static void addMatch(SpillSorter<Match> sorter, Entity end, long ref, long sequence, double score,
+                                 long detail, long paths) throws IOException {
+        var key = end.getId().toByteString();
+        sorter.add(new Match(key, ref, sequence, score, detail, paths), 144L + key.size());
+    }
+
+    private static long[] extend(State state, Details details, long target, long edge) {
+        if (!details.nodes() && !details.edges()) return new long[]{target};
+        int length = state.chain().length + (details.nodes() && details.edges() ? 2 : 1);
+        long[] chain = Arrays.copyOf(state.chain(), length);
+        if (details.edges()) chain[length - 2] = edge;
+        chain[length - 1] = target;
+        return chain;
+    }
+
+    private static long ref(Entity entity, Cache<Entity, Long> refs, Store entities, boolean compact) throws IOException {
         Long found = refs.get(entity);
         if (found != null) return found;
-        long offset = entities.add(entity.toByteArray());
+        Entity stored = compact ? Entity.newBuilder().setId(entity.getId()).setType(entity.getType()).setNode(true).build() : entity;
+        long offset = entities.add(stored.toByteArray());
         refs.put(entity, offset, size(entity) + 32);
         return offset;
     }
 
-    private List<List<Object>> results(Plan p, ExprEval eval, SpillWorkspace workspace, Store entities, Store details,
-                                       Store offsets, SpillSorter<Match> input, long root) throws IOException {
-        var order = Comparator.comparingDouble(Group::score);
-        if (!p.tail().orderBy().isEmpty() && p.tail().orderBy().getFirst().descending()) order = order.reversed();
-        Comparator<Group> rankOrder = p.tail().orderBy().isEmpty() ? Comparator.comparingLong(Group::sequence)
-                : order.thenComparingLong(Group::sequence);
-        var rank = new SpillSorter<>(workspace, GROUP, rankOrder, memory / 8, check);
-        String alias = p.tail().items().get(4).alias();
+    private List<List<Object>> results(Plan p, Entity start, ExprEval eval, SpillWorkspace workspace, Store entities,
+                                       Details details, SpillSorter<Match> input, boolean countGroups) throws IOException {
+        var rank = countGroups ? null : new SpillSorter<>(workspace, GROUP, rankOrder(p.order()), memory / 8, check);
         final class Aggregator {
             Match first;
             long offset;
-            int count;
+            long paths;
+            long matched;
             double score;
             void flush() throws IOException {
                 if (first == null) return;
-                eval.slots(Map.of(alias, ExprEval.Slot.scalar(score)));
-                if (p.tail().postFilter() == null || eval.isTrue(p.tail().postFilter())) {
-                    rank.add(new Group(first.end(), offset, first.sequence(), score, count), 96);
+                var id = Value.parseFrom(first.key());
+                if (p.tail().postFilter() != null) {
+                    var slots = new HashMap<String, ExprEval.Slot>();
+                    for (var column : p.columns()) {
+                        if (scalarGroup(column.output())) slots.put(column.name(), ExprEval.Slot.scalar(switch (column.output()) {
+                            case START_ID -> EntityCodec.object(start.getId());
+                            case END_ID -> EntityCodec.object(id);
+                            case SUM -> score;
+                            case COUNT -> paths;
+                            default -> throw new IllegalStateException();
+                        }));
+                    }
+                    eval.slots(slots);
+                    if (!eval.isTrue(p.tail().postFilter())) return;
                 }
+                matched++;
+                if (rank != null) rank.add(new Group(id, first.end(), offset, first.sequence(), score, paths), 128L + id.getSerializedSize() * 3L);
             }
             void add(Match row) throws IOException {
                 if (first == null || !row.key().equals(first.key())) {
                     flush();
                     first = row;
-                    offset = offsets.position();
-                    count = 0;
+                    if (details.offsets() != null) offset = details.offsets().position();
+                    paths = 0;
                     score = 0;
                 }
-                count++;
+                paths = Math.addExact(paths, row.paths());
                 score += row.score();
-                offsets.addLong(row.path());
+                if (details.offsets() != null) details.offsets().addLong(row.path());
             }
         }
         var aggregate = new Aggregator();
@@ -345,34 +469,87 @@ final class SpillPathQuery {
         long skip = p.tail().skip() == null ? 0 : ((Number) eval.eval(p.tail().skip())).longValue();
         long limit = p.tail().limit() == null ? Long.MAX_VALUE : ((Number) eval.eval(p.tail().limit())).longValue();
         if (skip < 0 || limit < 0) throw new ClusterException("SYNTAX", "LIMIT 或 SKIP 超出范围");
-        var start = body.apply(Entity.parseFrom(entities.get(root)));
+        if (countGroups) return countRow(Math.min(limit, Math.max(0, aggregate.matched - skip)));
+        if (limit == 0 || skip >= aggregate.matched) return List.of();
+
+        var startBody = p.returns(Output.START) ? body.apply(start) : null;
+        boolean endEntity = p.returns(Output.END);
         List<List<Object>> output = new ArrayList<>();
         long[] seen = {0};
-        long[] retained = {0};
+        var budget = new ResultBudget();
+        if (startBody != null) budget.add(size(start) * 2);
         rank.visit(group -> {
             if (seen[0]++ < skip || output.size() >= limit) return;
-            var end = body.apply(Entity.parseFrom(entities.get(group.end())));
-            var nodes = new ArrayList<List<Object>>();
-            var edges = new ArrayList<List<Object>>();
-            for (int i = 0; i < group.count(); i++) {
-                check.run();
-                var state = decodeState(details.get(offsets.getLong(group.first() + i * 8L)));
-                var pathNodes = new ArrayList<Object>();
-                var pathEdges = new ArrayList<Object>();
-                for (int j = 0; j < state.chain().length; j++) {
-                    var entity = Entity.parseFrom(entities.get(state.chain()[j]));
-                    retained[0] += size(entity) * 2;
-                    if (retained[0] > memory / 2) {
-                        throw new ClusterException("QUERY_MEMORY_EXCEEDED", "路径明细结果超过查询内存预算");
-                    }
-                    (j % 2 == 0 ? pathNodes : pathEdges).add(body.apply(entity));
+            budget.add(64L + p.columns().size() * 32L + group.id().getSerializedSize() * 3L);
+            var end = endEntity ? resultEntity(entities, group.end(), budget) : null;
+            var nodes = details.nodes() ? new ArrayList<List<Object>>() : null;
+            var edges = details.edges() ? new ArrayList<List<Object>>() : null;
+            if (details.paths() != null) {
+                for (long i = 0; i < group.paths(); i++) {
+                    check.run();
+                    budget.add(64);
+                    long[] chain = decodeState(details.paths().get(details.offsets().getLong(group.first() + i * 8L))).chain();
+                    if (nodes != null) nodes.add(pathEntities(entities, chain, 0, chain.length, edges == null ? 1 : 2, budget));
+                    if (edges != null) edges.add(pathEntities(entities, chain, nodes == null ? 0 : 1, chain.length - 1,
+                            nodes == null ? 1 : 2, budget));
                 }
-                nodes.add(pathNodes);
-                edges.add(pathEdges);
             }
-            output.add(List.of(start, end, nodes, edges, group.score()));
+            List<Object> row = new ArrayList<>(p.columns().size());
+            for (var column : p.columns()) row.add(switch (column.output()) {
+                case START -> startBody;
+                case START_ID -> EntityCodec.object(start.getId());
+                case END -> end;
+                case END_ID -> EntityCodec.object(group.id());
+                case NODES -> nodes;
+                case EDGES -> edges;
+                case SUM -> group.score();
+                case COUNT -> group.paths();
+            });
+            output.add(row);
         });
         return output;
+    }
+
+    private List<Object> pathEntities(Store entities, long[] chain, int from, int end, int step, ResultBudget budget) throws IOException {
+        var path = new ArrayList<Object>();
+        for (int i = from; i < end; i += step) path.add(resultEntity(entities, chain[i], budget));
+        return path;
+    }
+
+    private Map<String, Object> resultEntity(Store entities, long ref, ResultBudget budget) throws IOException {
+        var entity = Entity.parseFrom(entities.get(ref));
+        budget.add(size(entity) * 2);
+        return body.apply(entity);
+    }
+
+    private final class ResultBudget {
+        long retained;
+        void add(long bytes) {
+            retained += bytes;
+            if (retained > memory / 2) throw new ClusterException("QUERY_MEMORY_EXCEEDED", "路径聚合结果超过查询内存预算");
+        }
+    }
+
+    private static Comparator<Group> rankOrder(List<Order> order) {
+        return (left, right) -> {
+            for (var key : order) {
+                int cmp = switch (key.output()) {
+                    case START_ID -> 0;
+                    case END_ID -> compareId(left.id(), right.id());
+                    case SUM -> Double.compare(left.score(), right.score());
+                    case COUNT -> Long.compare(left.paths(), right.paths());
+                    default -> throw new IllegalStateException();
+                };
+                if (cmp != 0) return key.descending() ? -cmp : cmp;
+            }
+            return Long.compare(left.sequence(), right.sequence());
+        };
+    }
+
+    private static int compareId(Value left, Value right) {
+        if (left.hasIntValue() && right.hasIntValue()) return Long.compare(left.getIntValue(), right.getIntValue());
+        var bytes = ByteString.unsignedLexicographicalComparator();
+        return bytes.compare(left.getStringValueBytes(), right.getStringValueBytes());
     }
 
     private static State readState(DataInputStream input) throws IOException {
@@ -380,17 +557,18 @@ final class SpillPathQuery {
         if (size == 0 || size > 65) throw new IOException("路径临时文件记录长度异常");
         var chain = new long[size];
         for (int i = 0; i < size; i++) chain[i] = input.readLong();
-        return new State(chain, input.readDouble());
+        return new State(chain, input.readDouble(), input.readBoolean());
     }
 
     private static void writeState(DataOutputStream output, State state) throws IOException {
         output.writeByte(state.chain().length);
         for (long ref : state.chain()) output.writeLong(ref);
         output.writeDouble(state.score());
+        output.writeBoolean(state.invalidWeight());
     }
 
     private static byte[] encodeState(State state) throws IOException {
-        var bytes = new ByteArrayOutputStream(9 + state.chain().length * 8);
+        var bytes = new ByteArrayOutputStream(10 + state.chain().length * 8);
         try (var output = new DataOutputStream(bytes)) { writeState(output, state); }
         return bytes.toByteArray();
     }
@@ -414,11 +592,16 @@ final class SpillPathQuery {
         return edge.getSource().equals(vertex) ? edge.getTarget() : edge.getSource();
     }
     private static long size(Entity entity) { return entity == null ? 96 : 128L + entity.getSerializedSize() * 3L; }
-    private static double weight(Entity edge, String name) {
-        Object value = EntityCodec.object(edge.getPropertiesOrDefault(name, Value.getDefaultInstance()));
+    private static double weight(Entity edge, Weight weight) {
+        Object value = EntityCodec.object(edge.getPropertiesOrDefault(weight.property(), Value.getDefaultInstance()));
         if (value == null) return 0;
-        if (!(value instanceof Number number)) throw new ClusterException("TYPE_MISMATCH", "路径累乘要求数字属性");
+        if (weight.castToDouble()) value = ExprEval.cast(value, "DOUBLE");
+        if (!(value instanceof Number number)) throw weightError(weight);
         return number.doubleValue();
+    }
+
+    private static CengyanException weightError(Weight weight) {
+        return new CengyanException(ErrorCode.TYPE_MISMATCH, weight.castToDouble() ? "不能转换成 DOUBLE" : "算术运算需要数字");
     }
 
     private static List<List<Value>> batches(Collection<Value> values) {
@@ -463,7 +646,7 @@ final class SpillPathQuery {
             return result;
         }
 
-        Map<Value, List<Entity>> edges(Collection<Value> ids) {
+        Map<Value, List<Entity>> edges(Collection<Value> ids, HopPruning pruning, int depth) {
             var result = new LinkedHashMap<Value, List<Entity>>();
             var fresh = new ArrayList<Value>();
             for (Value id : ids) {
@@ -482,6 +665,7 @@ final class SpillPathQuery {
                     result.put(id, edges);
                 }
             }
+            if (pruning.active(depth)) result.replaceAll((id, edges) -> pruning.filter(depth, edges, check));
             guard(result.values().stream().flatMap(Collection::stream).mapToLong(SpillPathQuery::size).sum());
             return result;
         }

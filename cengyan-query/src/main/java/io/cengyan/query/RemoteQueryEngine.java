@@ -212,6 +212,8 @@ public final class RemoteQueryEngine {
             return new QueryResult(left.columns(), rows, 0);
         }
         if (statement instanceof Stmt.Next next) {
+            QueryResult optimized = spill(graph, next, eval, canceled);
+            if (optimized != null) return optimized;
             QueryResult previous = child(next.left(), requestId, graphName, params, canceled, schemaVersion);
             if (!next.yield().isEmpty()) previous = yieldColumns(previous, next.yield());
             RemoteQueryEngine engine = new RemoteQueryEngine(storage, duck.tempDirectory(), duck.memoryLimit(), duck.maxTempDirectorySize(),
@@ -1002,15 +1004,28 @@ public final class RemoteQueryEngine {
     /** RETURN 的投影：{@code RETURN *}、GROUP BY 校验、FINISH。 */
     private QueryResult select(GraphDefinition graph, Stmt.Select select, Map<String, Object> params,
                                ExprEval eval, BooleanSupplier canceled) {
-        var tail = select.tail();
+        QueryResult optimized = spill(graph, select, eval, canceled);
+        return optimized != null ? optimized : select(clauses(graph, select.clauses(), params, canceled), select.tail(), eval, canceled);
+    }
+
+    QueryResult spill(GraphDefinition graph, Stmt statement, ExprEval eval, BooleanSupplier canceled) {
         long memory = QueryMemory.current().limit();
-        var spillPlan = incoming == null && memory > 0 ? SpillPathQuery.plan(select) : null;
-        if (spillPlan != null && (tail.groupBy().isEmpty() || groupsMatch(tail.items(), tail.groupBy()))) {
-            var operator = new SpillPathQuery(graph, reads, queryScope, traversalThreads, memory,
-                    () -> check(canceled), this::entityBody);
-            return operator.execute(spillPlan, eval, duck.tempDirectory(), parseBudget(duck.maxTempDirectorySize()));
+        if (incoming != null || memory <= 0) return null;
+        SpillPathQuery.Column count = null;
+        if (statement instanceof Stmt.Next next) {
+            if (!next.yield().isEmpty() || !(next.right() instanceof Stmt.Select right) || !right.clauses().isEmpty()) return null;
+            count = SpillPathQuery.plainCount(right);
+            if (count == null) return null;
+            statement = next.left();
         }
-        return select(clauses(graph, select.clauses(), params, canceled), tail, eval, canceled);
+        if (!(statement instanceof Stmt.Select select)) return null;
+        var plan = SpillPathQuery.plan(select);
+        if (plan == null || count != null && plan.pathCount()) return null;
+        var pruning = plan.where().bind(graph, plan.edge(), eval);
+        if (pruning == null) return null;
+        var operator = new SpillPathQuery(graph, reads, queryScope, traversalThreads, memory,
+                () -> check(canceled), this::entityBody);
+        return operator.execute(plan, pruning, eval, duck.tempDirectory(), parseBudget(duck.maxTempDirectorySize()), count);
     }
 
     private QueryResult select(List<Map<String, Entity>> rows, Stmt.Tail tail, ExprEval eval, BooleanSupplier canceled) {
@@ -1074,7 +1089,7 @@ public final class RemoteQueryEngine {
         var scope = queryScope;
         if (elements.size() == 1) {
             List<Map<String, Entity>> result = new ArrayList<>();
-            for (var found : bindings(graph, source, null, null, null, hint, eval, scope, canceled, mode)) {
+            for (var found : bindings(graph, source, null, null, null, hint, eval, scope, canceled, mode, HopPruning.NONE)) {
                 var merged = mergeBindings(input, found);
                 if (merged != null) result.add(merged);
             }
@@ -1084,9 +1099,11 @@ public final class RemoteQueryEngine {
         for (int position = 0; position + 2 < elements.size(); position += 2) {
             if (!(elements.get(position) instanceof Stmt.Element.Node a) || !(elements.get(position + 1) instanceof Stmt.Element.Rel e)
                     || !(elements.get(position + 2) instanceof Stmt.Element.Node b)) throw new ClusterException("UNSUPPORTED", "远程分组路径模式尚未接入");
+            var pruning = elements.size() == 3 && input.isEmpty()
+                    ? hopPruning(graph, a.node(), e.edge(), b.node(), hint, eval) : HopPruning.NONE;
             var next = new ArrayList<Map<String, Entity>>();
             for (var row : rows) {
-                for (var found : bindings(graph, constrain(a.node(), row), e.edge(), constrain(b.node(), row), null, hint, eval, scope, canceled, mode)) {
+                for (var found : bindings(graph, constrain(a.node(), row), e.edge(), constrain(b.node(), row), null, hint, eval, scope, canceled, mode, pruning)) {
                     var merged = mergeBindings(row, found);
                     if (merged != null) next.add(merged);
                 }
@@ -1123,6 +1140,12 @@ public final class RemoteQueryEngine {
         // 最短路按层搜索，跳数不写上界也会停；枚举所有路径必须有界。
         if (max < 0 && search != null && search.contains("SHORTEST")) max = 32;
         if (max < 0 || max > 32 || min < 0 || min > max) throw new ClusterException("PATH_LIMIT", "路径搜索必须提供不超过 32 的跳数边界");
+        HopPruning pruning = search == null && group == null && input.isEmpty() && pattern.union().isEmpty()
+                && !Objects.equals(rel.edge().variable(), pathVariable)
+                ? hopPruning(graph, source, rel.edge(), target, filter, eval) : HopPruning.NONE;
+        min = pruning.minimum(min);
+        // MATCH 最后仍校验 WHERE。已编译完整谓词时，生成绑定前无需先构造一次完整路径来重复判断。
+        Expr pathFilter = pruning == HopPruning.NONE ? filter : null;
         boolean breadthFirst = group == null && min == 1 && ("ALL_SHORTEST".equals(search) || "ANY_SHORTEST".equals(search)
                 || ("SHORTEST".equals(search) && count == 1));
         List<Map<String, Entity>> output = new ArrayList<>();
@@ -1137,7 +1160,7 @@ public final class RemoteQueryEngine {
             } else {
                 paths = new ArrayList<>();
                 walkPathsParallel(graph, rel.edge(), target, bound, eval, canceled,
-                        pattern.mode() == null ? "WALK" : pattern.mode(), min, max, start, paths, filter, pathVariable);
+                        pattern.mode() == null ? "WALK" : pattern.mode(), min, max, start, paths, pathFilter, pathVariable, pruning);
             }
             paths.sort(Comparator.comparingInt(path -> path.edges().size()));
             Map<Value, List<PathFound>> byEnd = new LinkedHashMap<>();
@@ -1177,6 +1200,15 @@ public final class RemoteQueryEngine {
         return output;
     }
     private record PathFound(List<Entity> vertices, List<Entity> edges) { }
+
+    private static HopPruning hopPruning(GraphDefinition graph, Stmt.NodePat source, Stmt.EdgePat edge,
+                                          Stmt.NodePat target, Expr where, ExprEval eval) {
+        if (edge.variable() == null || edge.variable().equals(source.variable()) || edge.variable().equals(target.variable())) return HopPruning.NONE;
+        var shape = HopPruning.analyze(where, source.variable(), edge.variable());
+        if (shape == null) return HopPruning.NONE;
+        var pruning = shape.bind(graph, edge, eval);
+        return pruning == null ? HopPruning.NONE : pruning;
+    }
     /** 终点满足节点模式、整条路径满足 WHERE。先查终点，不满足时不必拼路径。 */
     private boolean acceptPath(Stmt.NodePat target, Stmt.EdgePat pattern, Map<String, Entity> initial, ExprEval eval, Expr where,
                                String pathVariable, List<Entity> vertices, List<Entity> edges) {
@@ -1373,7 +1405,9 @@ public final class RemoteQueryEngine {
      */
     private void walkPathsParallel(GraphDefinition graph, Stmt.EdgePat pattern, Stmt.NodePat target,
                                    Map<String, Entity> initial, ExprEval eval, BooleanSupplier canceled, String mode,
-                                   int min, int max, Entity start, List<PathFound> found, Expr where, String pathVariable) {
+                                   int min, int max, Entity start, List<PathFound> found, Expr where, String pathVariable,
+                                   HopPruning pruning) {
+        if (min > max) return;
         List<PathFound> frontier = List.of(new PathFound(List.of(start), List.of()));
         for (int depth = 0; depth <= max && !frontier.isEmpty(); depth++) {
             check(canceled);
@@ -1391,6 +1425,8 @@ public final class RemoteQueryEngine {
             prefetchAdjacent(graph, frontier, pattern, queryScope, canceled);
             List<List<Entity>> edgesByState = new ArrayList<>(frontier.size());
             LinkedHashSet<Value> targetIds = new LinkedHashSet<>();
+            Map<Value, List<Entity>> filtered = pruning.active(depth) ? new HashMap<>() : null;
+            int step = depth;
             for (PathFound state : frontier) {
                 Entity current = state.vertices().getLast();
                 if (mode.equalsIgnoreCase("SIMPLE") && state.vertices().size() > 1
@@ -1398,7 +1434,9 @@ public final class RemoteQueryEngine {
                     edgesByState.add(List.of());
                     continue;
                 }
-                List<Entity> edges = adjacent(graph, current.getId(), pattern, queryScope);
+                List<Entity> edges = filtered == null ? adjacent(graph, current.getId(), pattern, queryScope)
+                        : filtered.computeIfAbsent(current.getId(), id -> pruning.filter(step,
+                                adjacent(graph, id, pattern, queryScope), () -> check(canceled)));
                 edgesByState.add(edges);
                 for (Entity edge : edges) {
                     Value id = edge.getSource().equals(current.getId()) ? edge.getTarget() : edge.getSource();
@@ -1515,11 +1553,13 @@ public final class RemoteQueryEngine {
     }
     private List<Map<String, Entity>> bindings(GraphDefinition graph, Stmt.NodePat source, Stmt.EdgePat edge, Stmt.NodePat target,
                                                 Expr where, ExprEval eval, TransactionEngine.QueryScope scope, BooleanSupplier canceled, String mode) {
-        return bindings(graph, source, edge, target, where, where, eval, scope, canceled, mode);
+        var pruning = edge == null ? HopPruning.NONE : hopPruning(graph, source, edge, target, where, eval);
+        return bindings(graph, source, edge, target, where, where, eval, scope, canceled, mode, pruning);
     }
     /** @param hint 只用来取起点 ID 候选的条件，例如 MATCH 子句的 WHERE；不在这里过滤 */
     private List<Map<String, Entity>> bindings(GraphDefinition graph, Stmt.NodePat source, Stmt.EdgePat edge, Stmt.NodePat target,
-                                                Expr where, Expr hint, ExprEval eval, TransactionEngine.QueryScope scope, BooleanSupplier canceled, String mode) {
+                                                Expr where, Expr hint, ExprEval eval, TransactionEngine.QueryScope scope,
+                                                BooleanSupplier canceled, String mode, HopPruning pruning) {
         List<Map<String, Entity>> result = new ArrayList<>();
         List<Entity> starts = starts(graph, source, hint, eval, scope);
         for (Entity node : starts) {
@@ -1537,7 +1577,7 @@ public final class RemoteQueryEngine {
                 if (max < 0 || max > 32 || min < 0 || min > max) throw new ClusterException("PATH_LIMIT", "路径跳数必须有界且不超过 32");
                 List<PathFound> paths = new ArrayList<>();
                 walkPathsParallel(graph, edge, target, row, eval, canceled, mode == null ? "WALK" : mode,
-                        min, max, node, paths, where, null);
+                        pruning.minimum(min), max, node, paths, where, null, pruning);
                 for (PathFound path : paths) {
                     var bound = new LinkedHashMap<>(row);
                     if (target.variable() != null) bound.put(target.variable(), path.vertices().getLast());

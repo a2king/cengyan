@@ -16,6 +16,10 @@ public sealed interface Expr {
     record Prop(String variable, String field) implements Expr {
     }
 
+    /** 属性访问的目标是显式表达式，例如 {@code e[0].weight}。 */
+    record Field(Expr value, String name) implements Expr {
+    }
+
     record Call(String name, List<Expr> args) implements Expr {
     }
 
@@ -99,6 +103,7 @@ public sealed interface Expr {
             case Param ignored -> List.of();
             case Variable ignored -> List.of();
             case Prop ignored -> List.of();
+            case Field field -> List.of(field.value());
             case Call call -> call.args();
             case Reduce reduce -> List.of(reduce.initial(), reduce.collection(), reduce.body());
             case Unary unary -> List.of(unary.inner());
