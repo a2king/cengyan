@@ -84,6 +84,7 @@ public final class ConfigCatalog {
                 return null;
             }
             case "label" -> { return value.matches("[A-Za-z0-9_.-]{0,64}") ? null : "只能包含字母、数字、下划线、点和短横线，最长 64 位"; }
+            case "boolean" -> { return value.equals("true") || value.equals("false") ? null : "必须为 true 或 false"; }
             case "jvm" -> {
                 if (value.isBlank()) return null;
                 for (String token : value.split("\\s+"))

@@ -93,8 +93,16 @@ public final class RocksStateMachine extends BaseStateMachine {
     private final Set<String> busyScans = new HashSet<>();
     private volatile Map<String, Long> lastUsage = Map.of();
     private final long snapshotBytesPerSecond;
+    private final java.util.concurrent.Executor snapshotExecutor;
+    // These fields are guarded by snapshotLock.
+    private boolean snapshotInProgress;
+    private boolean snapshotSuspended;
+    private long snapshotGeneration;
+    private long reportedSnapshotIndex = -1;
+    private long snapshotRetryAfter = System.nanoTime();
     private final Path bootstrapCheckpoint;
     private volatile boolean untrusted;
+    private volatile TermIndex restoredPosition = TermIndex.INITIAL_VALUE;
     private Path untrustedMarker;
     /** 图空间已经删除。新的导入和查询直接拒绝；正在进行的调用结束于关闭数据库之前。 */
     private volatile boolean dropping;
@@ -110,9 +118,13 @@ public final class RocksStateMachine extends BaseStateMachine {
         this(snapshotBytesPerSecond, null);
     }
     RocksStateMachine(long snapshotBytesPerSecond, Path bootstrapCheckpoint) {
+        this(snapshotBytesPerSecond, bootstrapCheckpoint, null);
+    }
+    RocksStateMachine(long snapshotBytesPerSecond, Path bootstrapCheckpoint, java.util.concurrent.Executor snapshotExecutor) {
         if (snapshotBytesPerSecond < 1) throw new IllegalArgumentException("快照带宽必须为正数");
         this.snapshotBytesPerSecond = snapshotBytesPerSecond;
         this.bootstrapCheckpoint = bootstrapCheckpoint;
+        this.snapshotExecutor = snapshotExecutor;
     }
 
     public boolean isUntrusted() { return untrusted; }
@@ -216,7 +228,7 @@ public final class RocksStateMachine extends BaseStateMachine {
     }
 
     /** 拒绝这张图上新的导入和查询。已进入的调用在关闭数据库时排空，避免文件句柄把空间留住。 */
-    void beginDrop() { dropping = true; }
+    void beginDrop() { synchronized (snapshotLock) { dropping = true; } }
 
     /** 测试用：不经过 Raft，在本分片上走 apply 的同一条发布路径。 */
     BatchResult publishLocal(io.cengyan.protocol.proto.ClusterProtocol.ImportPublish publish) throws IOException {
@@ -314,6 +326,7 @@ public final class RocksStateMachine extends BaseStateMachine {
         if (leftover.directories() > 0)
             LOG.warning("删除 " + groupId + " 上次未装完的快照残留 " + leftover.directories() + " 个，释放 " + leftover.bytes() + " 字节");
         Files.createDirectories(stateDirectory);
+        storage.discardPending();
         untrustedMarker = stateDirectory.getParent().resolve("untrusted-import");
         untrusted = Files.exists(untrustedMarker);
         if (bootstrapCheckpoint != null && Files.exists(bootstrapCheckpoint)) {
@@ -326,6 +339,7 @@ public final class RocksStateMachine extends BaseStateMachine {
     }
 
     @Override public synchronized void pause() {
+        invalidateBackgroundSnapshot();
         getLifeCycle().transition(org.apache.ratis.util.LifeCycle.State.PAUSING);
         dbLock.writeLock().lock();
         try {
@@ -339,6 +353,10 @@ public final class RocksStateMachine extends BaseStateMachine {
         restore();
         getLifeCycle().transition(org.apache.ratis.util.LifeCycle.State.STARTING);
         getLifeCycle().transition(org.apache.ratis.util.LifeCycle.State.RUNNING);
+        synchronized (snapshotLock) {
+            reportedSnapshotIndex = -1;
+            snapshotSuspended = false;
+        }
     }
     @Override public StateMachineStorage getStateMachineStorage() { return storage; }
 
@@ -372,6 +390,7 @@ public final class RocksStateMachine extends BaseStateMachine {
             if (adopted != null && !adopted.equals(position)) throw new IOException("安装的快照与库内应用位置不一致");
             EntityCountStore.initialize(db, writes);
             setLastAppliedTermIndex(position);
+            restoredPosition = position;
             if (adopted != null) storage.capture(db, adopted.getTerm(), adopted.getIndex(), snapshotBytesPerSecond);
             else storage.reload();
         } catch (RocksDBException | IOException | RuntimeException ex) {
@@ -397,6 +416,28 @@ public final class RocksStateMachine extends BaseStateMachine {
         catch (Exception ex) {
             markUntrusted(entry.getTerm(), entry.getIndex(), "decode", ex);
             return CompletableFuture.failedFuture(ex);
+        }
+        // RocksDB can be durably ahead of the last published checkpoint after an
+        // interrupted seal. Ratis may replay this prefix even though the atomic
+        // RocksDB batch, including its APPLIED marker, has already persisted.
+        TermIndex restored = restoredPosition;
+        if (entry.getIndex() <= restored.getIndex()
+                && (entry.getIndex() == restored.getIndex() ? entry.getTerm() == restored.getTerm() : entry.getTerm() <= restored.getTerm())) {
+            dbLock.readLock().lock();
+            try {
+                byte[] key = namespace((byte) 1, command.getRequestId().getBytes(StandardCharsets.UTF_8));
+                byte[] saved = db.get(key);
+                BatchResult result = failure("FAILED", "Raft 已恢复日志，原响应已不可用");
+                if (saved != null) {
+                    var old = IdempotencyRecord.parseFrom(saved);
+                    byte[] digest = digest(command.toBuilder().clearExpiresAtMs().clearControllerEpoch().build().toByteArray());
+                    if (MessageDigest.isEqual(digest, old.getDigest().toByteArray())) result = old.getResult();
+                }
+                return CompletableFuture.completedFuture(message(result.toByteArray()));
+            } catch (IOException | RocksDBException ex) {
+                markUntrusted(entry.getTerm(), entry.getIndex(), command.getRequestId(), ex);
+                return CompletableFuture.failedFuture(ex);
+            } finally { dbLock.readLock().unlock(); }
         }
         // 导入发布自己管锁：比对和重写在读锁下做，查询不用等它。
         if (command.hasImportPublish()) return applyPublish(command, entry.getIndex(), entry.getTerm());
@@ -635,6 +676,75 @@ public final class RocksStateMachine extends BaseStateMachine {
     }
 
     @Override public long takeSnapshot() throws IOException {
+        if (snapshotExecutor == null) return takeSnapshotSynchronously();
+        synchronized (snapshotLock) {
+            if (!canSnapshot()) return -1;
+            var published = storage.getLatestSnapshot();
+            if (published != null && published.getIndex() > reportedSnapshotIndex) {
+                reportedSnapshotIndex = published.getIndex();
+                return reportedSnapshotIndex;
+            }
+            if (snapshotInProgress || System.nanoTime() - snapshotRetryAfter < 0
+                    || getLastAppliedTermIndex().getIndex() <= reportedSnapshotIndex) return -1;
+            long generation = snapshotGeneration;
+            snapshotInProgress = true;
+            try { snapshotExecutor.execute(() -> sealBackgroundSnapshot(generation)); }
+            catch (java.util.concurrent.RejectedExecutionException ex) {
+                snapshotInProgress = false;
+                snapshotRetryAfter = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(250);
+            }
+            // Ratis only advances its snapshot index and purges logs for a completed snapshot.
+            return -1;
+        }
+    }
+
+    private boolean canSnapshot() {
+        return !snapshotSuspended && !dropping && !untrusted
+                && getLifeCycle().getCurrentState() == org.apache.ratis.util.LifeCycle.State.RUNNING;
+    }
+
+    private void invalidateBackgroundSnapshot() {
+        synchronized (snapshotLock) {
+            snapshotSuspended = true;
+            snapshotGeneration++;
+        }
+    }
+
+    private void sealBackgroundSnapshot(long generation) {
+        Path pending = null;
+        try {
+            TermIndex position;
+            synchronized (snapshotLock) {
+                if (!canSnapshot() || generation != snapshotGeneration) return;
+                dbLock.writeLock().lock();
+                try {
+                    if (db == null || !canSnapshot()) return;
+                    position = getLastAppliedTermIndex();
+                    var published = storage.getLatestSnapshot();
+                    if (position.getIndex() < 0 || (published != null && published.getIndex() >= position.getIndex())) return;
+                    flushHeld();
+                    pending = storage.stage(db, position);
+                } finally { dbLock.writeLock().unlock(); }
+            }
+            var verified = storage.checksum(pending, position, snapshotBytesPerSecond);
+            synchronized (snapshotLock) {
+                if (canSnapshot() && generation == snapshotGeneration) storage.publish(pending, verified);
+            }
+        } catch (IOException | RocksDBException | RuntimeException ex) {
+            synchronized (snapshotLock) {
+                snapshotRetryAfter = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            }
+            if (!(ex instanceof java.io.InterruptedIOException)) {
+                LOG.warning("分片快照校验失败 " + getGroupId() + "：" + ex);
+            }
+        } finally {
+            try { if (pending != null) CheckpointStorage.deleteTree(pending); }
+            catch (IOException ex) { LOG.warning("清理待发布快照失败：" + ex.getMessage()); }
+            finally { synchronized (snapshotLock) { snapshotInProgress = false; } }
+        }
+    }
+
+    private long takeSnapshotSynchronously() throws IOException {
         if (rebuildOnly) throw new IOException("重建分片不生成快照");
         synchronized (snapshotLock) {
             final TermIndex position;
@@ -659,7 +769,10 @@ public final class RocksStateMachine extends BaseStateMachine {
 
     public org.apache.ratis.statemachine.SnapshotInfo pinCheckpoint(long minimumIndex) throws IOException {
         synchronized (snapshotLock) {
-            if (takeSnapshot() < minimumIndex) throw new IOException("分片应用尚未追到创建 checkpoint 所需的位置");
+            var published = storage.getLatestSnapshot();
+            if ((published == null || published.getIndex() < minimumIndex)
+                    && takeSnapshotSynchronously() < minimumIndex)
+                throw new IOException("分片应用尚未追到创建 checkpoint 所需的位置");
             return storage.pinLatest();
         }
     }
@@ -1103,6 +1216,7 @@ public final class RocksStateMachine extends BaseStateMachine {
         }
     }
     @Override public void close() {
+        invalidateBackgroundSnapshot();
         dbLock.writeLock().lock();
         try { closeHeld(); }
         finally { dbLock.writeLock().unlock(); }

@@ -33,6 +33,12 @@ public final class RaftNode implements AutoCloseable {
     private final ConcurrentHashMap<RaftGroupId, RocksStateMachine> machines = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<RaftGroupId, Path> bootstrapCheckpoints = new ConcurrentHashMap<>();
     private final java.util.Set<RaftGroupId> electionsPaused = ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.ExecutorService snapshotSealer = new java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 0, TimeUnit.MILLISECONDS, new java.util.concurrent.SynchronousQueue<>(), task -> {
+                Thread thread = new Thread(task, "raft-snapshot-sealer");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     public RaftNode(String clusterId, String nodeId, String host, int port, Path directory,
                     RaftGroup bootstrapGroup, RaftSettings settings) throws IOException {
@@ -90,18 +96,20 @@ public final class RaftNode implements AutoCloseable {
         }
         long snapshotRate = Long.parseLong(operations.getProperty("background_bytes_per_second", "67108864"));
         if (snapshotRate < 1) throw new IOException("快照带宽配置必须为正数");
+        boolean asyncSnapshotSeal = Boolean.parseBoolean(operations.getProperty("async_snapshot_seal", "false"));
         server = RaftServer.newBuilder().setServerId(RaftPeerId.valueOf(nodeId))
                 .setGroup(bootstrapGroup).setProperties(properties).setOption(RaftStorage.StartupOption.RECOVER)
                 .setStateMachineRegistry(id -> {
                     if (metadataOnly && !id.equals(bootstrapGroup.getGroupId())) throw new IllegalStateException("重建模式禁止打开 Data Raft Group");
-                    return machines.computeIfAbsent(id, ignored -> new RocksStateMachine(snapshotRate, bootstrapCheckpoints.get(id)));
+                    return machines.computeIfAbsent(id, ignored -> new RocksStateMachine(snapshotRate, bootstrapCheckpoints.get(id),
+                            asyncSnapshotSeal && !id.equals(metadataGroupId) ? snapshotSealer : null));
                 }).build();
         try { server.start(); }
         catch (IOException | RuntimeException ex) {
             try { server.close(); } catch (IOException cleanup) { ex.addSuppressed(cleanup); }
             throw ex;
         }
-        } catch (IOException | RuntimeException ex) { ownerLock.release(); ownerChannel.close(); throw ex; }
+        } catch (IOException | RuntimeException ex) { snapshotSealer.shutdownNow(); ownerLock.release(); ownerChannel.close(); throw ex; }
     }
 
     private static void verifyIdentity(Path directory, String cluster, String node, RaftGroupId controlGroup) throws IOException {
@@ -449,6 +457,13 @@ public final class RaftNode implements AutoCloseable {
         }
     }
     @Override public void close() throws IOException {
-        try { server.close(); } finally { if (ownerLock.isValid()) ownerLock.release(); ownerChannel.close(); }
+        try { server.close(); }
+        finally {
+            snapshotSealer.shutdownNow();
+            try {
+                while (!snapshotSealer.isTerminated()) snapshotSealer.awaitTermination(1, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+            finally { if (ownerLock.isValid()) ownerLock.release(); ownerChannel.close(); }
+        }
     }
 }

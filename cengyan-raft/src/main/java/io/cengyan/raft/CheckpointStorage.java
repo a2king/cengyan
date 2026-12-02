@@ -32,6 +32,7 @@ import java.util.regex.Pattern;
 final class CheckpointStorage implements StateMachineStorage {
     static final String DB_DIRECTORY = "db";
     private static final Pattern SNAPSHOT = Pattern.compile("snap-(\\d+)_(\\d+)");
+    private static final String PENDING = "pending-snap-";
     private File stateMachineDir;
     private volatile SnapshotInfo latest;
     private volatile Path live;
@@ -102,16 +103,51 @@ final class CheckpointStorage implements StateMachineStorage {
             return;
         }
         deleteTree(directory);
+        checkpoint(db, directory);
+    }
+
+    Path stage(RocksDB db, TermIndex position) throws IOException, RocksDBException {
+        Path directory = stateMachineDir.toPath().resolve(PENDING + position.getTerm() + "_" + position.getIndex());
+        deleteTree(directory);
+        checkpoint(db, directory);
+        return directory;
+    }
+
+    private void checkpoint(RocksDB db, Path directory) throws IOException, RocksDBException {
         try (Checkpoint checkpoint = Checkpoint.create(db)) {
             checkpoint.createCheckpoint(directory.toString());
         }
     }
 
-    SnapshotInfo seal(long term, long index, long bytesPerSecond) throws IOException {
+    void discardPending() throws IOException {
+        try (var children = Files.list(stateMachineDir.toPath())) {
+            for (Path child : children.filter(p -> p.getFileName().toString().startsWith(PENDING)).toList()) {
+                deleteTree(child);
+            }
+        }
+    }
+
+    SnapshotInfo checksum(Path directory, TermIndex position, long bytesPerSecond) throws IOException {
+        return describe(directory, position, bytesPerSecond, latest);
+    }
+
+    synchronized void publish(Path pending, SnapshotInfo verified) throws IOException {
+        if (latest != null && latest.getIndex() >= verified.getIndex()) return;
+        TermIndex position = verified.getTermIndex();
+        Path directory = stateMachineDir.toPath().resolve(name(position.getTerm(), position.getIndex()));
+        deleteTree(directory);
+        Files.move(pending, directory, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        var files = verified.getFiles().stream()
+                .map(file -> new FileInfo(directory.resolve(file.getPath().getFileName()), file.getFileDigest())).toList();
+        latest = new FileListSnapshotInfo(files, position);
+    }
+
+    synchronized SnapshotInfo seal(long term, long index, long bytesPerSecond) throws IOException {
         Path directory = stateMachineDir.toPath().resolve(name(term, index));
         if (!Files.exists(directory.resolve("CURRENT"))) throw new IOException("快照目录不存在：" + directory);
-        if (latest != null && latest.getIndex() == index) return latest;
-        SnapshotInfo info = describe(directory, TermIndex.valueOf(term, index), bytesPerSecond);
+        SnapshotInfo previous = latest;
+        if (previous != null && previous.getIndex() == index) return previous;
+        SnapshotInfo info = describe(directory, TermIndex.valueOf(term, index), bytesPerSecond, previous);
         latest = info;
         return info;
     }
@@ -158,10 +194,17 @@ final class CheckpointStorage implements StateMachineStorage {
     }
 
     private SnapshotInfo describe(Path directory, TermIndex position) throws IOException {
-        return describe(directory, position, Long.MAX_VALUE);
+        return describe(directory, position, Long.MAX_VALUE, null);
     }
 
-    private SnapshotInfo describe(Path directory, TermIndex position, long bytesPerSecond) throws IOException {
+    private SnapshotInfo describe(Path directory, TermIndex position, long bytesPerSecond,
+                                  SnapshotInfo previous) throws IOException {
+        var previousFiles = new java.util.HashMap<String, FileInfo>();
+        if (previous != null) {
+            for (FileInfo file : previous.getFiles()) {
+                previousFiles.put(file.getPath().getFileName().toString(), file);
+            }
+        }
         List<FileInfo> files = new ArrayList<>();
         long started = System.nanoTime();
         long read = 0;
@@ -171,16 +214,27 @@ final class CheckpointStorage implements StateMachineStorage {
                 if (filename.endsWith(MD5FileUtil.MD5_SUFFIX) || filename.endsWith(MD5FileUtil.MD5_SUFFIX + ".tmp")) continue;
                 MD5Hash digest = storedDigest(file);
                 if (digest == null) {
-                    digest = MD5FileUtil.computeMd5ForFile(file.toFile());
+                    FileInfo old = previousFiles.get(filename);
+                    // SST 不可变。只复用同一 inode 的校验值，同名新文件仍重新校验。
+                    if (filename.endsWith(".sst") && old != null && sameFile(file, old.getPath())) {
+                        digest = old.getFileDigest();
+                    } else {
+                        digest = MD5FileUtil.computeMd5ForFile(file.toFile());
+                        read += Files.size(file);
+                        pace(read, started, bytesPerSecond);
+                    }
                     MD5FileUtil.saveMD5File(file.toFile(), digest);
-                    read += Files.size(file);
-                    pace(read, started, bytesPerSecond);
                 }
                 files.add(new FileInfo(file.toAbsolutePath(), digest));
             }
         }
         if (files.isEmpty()) throw new IOException("快照目录没有文件：" + directory);
         return new FileListSnapshotInfo(files, position);
+    }
+
+    private static boolean sameFile(Path file, Path previous) throws IOException {
+        try { return Files.isSameFile(file, previous); }
+        catch (java.nio.file.NoSuchFileException ex) { return false; }
     }
 
     private static MD5Hash storedDigest(Path file) {
