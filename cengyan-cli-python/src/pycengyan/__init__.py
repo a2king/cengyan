@@ -1,4 +1,4 @@
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 from .cluster import MAX_BATCH_BYTES, MAX_BATCH_ROWS, ClusterClient, ClusterGraph
 from .compute_transport import ComputeTransport

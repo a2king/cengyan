@@ -34,6 +34,7 @@ class ConcurrentTransactionsTest {
             var data = new DistributedGraph(storage);
             var definition = data.createUniqueIndex("index", "G", IndexDefinition.newBuilder().setNode(true).setTypeName("N")
                     .setName("unique-key").setUnique(true).addProperties("key").build());
+            data.rebuildIndex("rebuild-index", "G", "unique-key");
             CountDownLatch start = new CountDownLatch(1);
             List<Future<String>> writers = new ArrayList<>();
             for (int i = 0; i < 2; i++) {

@@ -266,7 +266,15 @@ message PropertyDefinition {
   string source_property = 4;
   string comment = 5;
 }
-message IndexDefinition { string name = 1; bool node = 2; string type_name = 3; repeated string properties = 4; bool unique = 5; string index_id = 6; }
+message IndexDefinition {
+  string name = 1;
+  bool node = 2;
+  string type_name = 3;
+  repeated string properties = 4;
+  bool unique = 5;
+  string index_id = 6;
+  bool pending = 7;
+}
 message Entity {
   Value id = 1; string type = 2; bool node = 3; Value source = 4; Value target = 5;
   map<string, Value> properties = 6; string state = 7;

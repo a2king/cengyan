@@ -69,6 +69,7 @@ export interface IndexRow {
   properties: string;
   unique: boolean;
   ready: boolean;
+    building?: boolean;
 }
 
 export interface StatsRow {

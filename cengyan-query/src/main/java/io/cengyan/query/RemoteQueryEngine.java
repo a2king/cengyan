@@ -114,7 +114,7 @@ public final class RemoteQueryEngine {
         catch (ParseException ex) { throw new ClusterException("SYNTAX", ex.getMessage()); }
         if (statements.size() != 1) throw new ClusterException("SYNTAX", "网络请求一次只执行一条语句");
         Stmt statement = statements.getFirst();
-        // USE g 查询：只对这一条查询换图。Compute 入口已按这个图取了 Schema 租约。
+        // USE g 查询：只对这一条查询换图。
         if (statement instanceof Stmt.UseQuery use) { graphName = use.graph(); statement = use.body(); }
         if (statement instanceof Stmt.Set || statement instanceof Stmt.Insert || statement instanceof Stmt.InsertGraph || statement instanceof Stmt.Delete || statement instanceof Stmt.Mutate || statement instanceof Stmt.InsertUsing) {
             com.google.protobuf.ByteString requestKey = TransactionEngine.text("gql/request/" + requestId);
@@ -283,8 +283,7 @@ public final class RemoteQueryEngine {
                 }).toList();
                 return new QueryResult(columns, rows, 0);
             }
-            if (show.kind() == Stmt.Show.Kind.INDEXES) return new QueryResult(List.of("name", "target", "type", "properties", "unique", "ready"),
-                    graph.getIndexesList().stream().map(i -> List.<Object>of(i.getName(), i.getNode() ? "NODE" : "REL", i.getTypeName(), String.join(",", i.getPropertiesList()), i.getUnique(), true)).toList(), 0);
+            if (show.kind() == Stmt.Show.Kind.INDEXES) return showIndexes(graph);
             if (show.kind() == Stmt.Show.Kind.ALIASES) return new QueryResult(List.of("alias", "graph"), List.of(), 0);
         }
         if (statement instanceof Stmt.Describe describe) {
@@ -472,6 +471,26 @@ public final class RemoteQueryEngine {
      * CREATE GRAPH，可以带标准的图类型 {@code { ... }} 或 {@code LIKE 另一张图}。类型先在这里校验完，
      * 避免图建好了、类型建到一半失败。{@code IF NOT EXISTS} 时图已存在就什么都不做。
      */
+    private QueryResult showIndexes(GraphDefinition graph) {
+        Optional<IndexDefinition> building = data.buildingIndex(graph);
+        if (building.isEmpty() && graph.getState().equals("INDEX_BUILDING")) {
+            // 读取任务时构建可能刚结束，此时用最新目录返回已经发布的索引。
+            graph = catalog.graph(graph.getName());
+            building = data.buildingIndex(graph);
+        }
+        List<List<Object>> rows = new ArrayList<>();
+        for (IndexDefinition index : graph.getIndexesList()) {
+            boolean activeBuild = building.isPresent() && building.get().getName().equals(index.getName());
+            rows.add(indexRow(index, !index.getPending(), activeBuild));
+        }
+        return new QueryResult(List.of("name", "target", "type", "properties", "unique", "ready", "building"), rows, 0);
+    }
+
+    private static List<Object> indexRow(IndexDefinition index, boolean ready, boolean building) {
+        return List.of(index.getName(), index.getNode() ? "NODE" : "REL", index.getTypeName(),
+                String.join(",", index.getPropertiesList()), index.getUnique(), ready, building);
+    }
+
     private QueryResult createGraph(String requestId, Stmt.CreateGraph create) {
         if (create.ifNotExists()) {
             try {
