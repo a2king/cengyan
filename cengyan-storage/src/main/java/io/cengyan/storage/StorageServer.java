@@ -32,6 +32,24 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class StorageServer implements AutoCloseable {
     private static final String BIND_HOST = "0.0.0.0";
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(StorageServer.class);
+    private long nextRaftFailureLog = System.nanoTime();
+    private long suppressedRaftFailures;
+
+    private synchronized void logRaftFailure(String method, RequestContext context,
+                                             org.apache.ratis.server.RaftServer.Division division, Throwable error) {
+        long now = System.nanoTime();
+        if (now - nextRaftFailureLog < 0) {
+            suppressedRaftFailures++;
+            return;
+        }
+        log.warn("Raft 请求失败 node={} method={} graph={} part={} requestId={} commitIndex={} appliedIndex={} suppressed={} cause={}",
+                config.nodeId(), method, context.getGraphId(), context.getPartId(), context.getRequestId(),
+                division.getRaftLog().getLastCommittedIndex(), division.getInfo().getLastAppliedIndex(),
+                suppressedRaftFailures, error == null ? "未确认" : error.toString());
+        suppressedRaftFailures = 0;
+        nextRaftFailureLog = now + TimeUnit.SECONDS.toNanos(1);
+    }
     private final StorageConfig config;
     private final RaftNode node;
     private final RpcServer rpc;
@@ -771,7 +789,10 @@ public final class StorageServer implements AutoCloseable {
                     }
                     submitted.whenComplete((reply, failure) -> {
                         if (publish) replicaBootstrap.endPublish(groupId);
-                        if (failure != null) result.complete(response("FAILED", "Raft 未返回确认，写入状态可能未知", ByteString.EMPTY));
+                        if (failure != null) {
+                            result.complete(response("FAILED", "Raft 未返回确认，写入状态可能未知", ByteString.EMPTY));
+                            logRaftFailure(inbound.getMethod(), context, division, failure);
+                        }
                         else if (reply.isSuccess()) {
                             ByteString body = ByteString.copyFrom(reply.getMessage().getContent().toByteArray());
                             if (read) result.complete(response("OK", "", body));
@@ -786,8 +807,12 @@ public final class StorageServer implements AutoCloseable {
                         }
                         else if (reply.getNotLeaderException() != null || reply.getLeaderNotReadyException() != null || reply.getLeaderSteppingDownException() != null || (read && reply.getReadIndexException() != null)) {
                             result.complete(notLeader(division.getInfo(), division.getRaftConf().getAllPeers()));
-                        } else result.complete(response("FAILED", "Raft 请求未成功："
-                                + (reply.getException() == null ? "未确认" : reply.getException().getClass().getSimpleName()), ByteString.EMPTY));
+                        } else {
+                            var error = reply.getException();
+                            result.complete(response("FAILED", "Raft 请求未成功："
+                                    + (error == null ? "未确认" : error.getClass().getSimpleName()), ByteString.EMPTY));
+                            logRaftFailure(inbound.getMethod(), context, division, error);
+                        }
                     });
                 } catch (ClusterException ex) {
                     result.complete(response(ex.code(), ex.getMessage(), ByteString.EMPTY));
