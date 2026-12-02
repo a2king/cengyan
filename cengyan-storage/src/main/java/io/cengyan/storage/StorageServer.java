@@ -112,9 +112,19 @@ public final class StorageServer implements AutoCloseable {
         Thread t = new Thread(r, "storage-join"); t.setDaemon(true); return t;
     });
     private final HostMetrics hostMetrics = new HostMetrics();
+    private final String invocation;
+    private volatile PreparedRestart preparedRestart;
+    private record PreparedRestart(String maintenanceId, long deadline,
+            java.util.Map<RaftGroupId, org.apache.ratis.server.protocol.TermIndex> applied) { }
 
     public StorageServer(StorageConfig config) throws IOException, InterruptedException {
+        this(config, "", "");
+    }
+
+    private StorageServer(StorageConfig config, String invocation, String previousCleanInvocation)
+            throws IOException, InterruptedException {
         this.config = config;
+        this.invocation = invocation;
         StorageGateway.setIdempotencyWindowMs(config.idempotencyWindowMs());
         // 不转换或删除旧单机数据。
         if (Files.exists(config.directory().resolve("_system")) || Files.exists(config.directory().resolve("CURRENT"))) {
@@ -122,7 +132,7 @@ public final class StorageServer implements AutoCloseable {
         }
         if (config.rebuildData()) throw new IOException("rebuild 数据模式已移除。请改为 data_storage_mode=raft，清空数据目录后重新建图导入");
         node = new RaftNode(config.clusterId(), config.nodeId(), config.raftAddress().getHostString(), config.raftAddress().getPort(),
-                config.directory(), config.metadataGroup(), config.raftSettings(), false, BIND_HOST);
+                config.directory(), config.metadataGroup(), config.raftSettings(), false, BIND_HOST, previousCleanInvocation);
         gateway = new StorageGateway(config.clusterId(), config.metadataMembers().stream()
                 .map(peer -> StorageConfig.endpoint(peer.getClientAddress())).toList());
         gateway.limit(config.rpcMaxPayload(), config.rpcMaxInflight());
@@ -336,12 +346,27 @@ public final class StorageServer implements AutoCloseable {
             (method.equals("import.finish") ? importRequests : maintenance).execute(() -> {
                 try {
                     if (method.equals("maintenance.flush")) {
-                        for (io.cengyan.raft.RocksStateMachine machine : node.importMachines()) machine.flushForRestart();
+                        String maintenanceId = body.toStringUtf8();
+                        if (maintenanceId.isEmpty()) {
+                            for (var machine : node.importMachines()) machine.flushForRestart();
+                        } else {
+                            preparedRestart = null;
+                            requireMaintenance(maintenanceId);
+                            awaitWriteDrain();
+                            var applied = node.flushForPlannedRestart();
+                            requireMaintenance(maintenanceId);
+                            preparedRestart = new PreparedRestart(maintenanceId,
+                                    System.nanoTime() + TimeUnit.MINUTES.toNanos(5), applied);
+                            pending.complete(response("OK", "", ByteString.copyFromUtf8("planned-restart")));
+                            return;
+                        }
                     } else {
                         var beat = io.cengyan.protocol.proto.ClusterProtocol.ImportHeartbeat.parseFrom(body);
                         for (io.cengyan.raft.RocksStateMachine machine : node.importMachines()) machine.finishImport(beat.getSessionId(), beat.getAbort());
                     }
                     pending.complete(response("OK", "", com.google.protobuf.ByteString.EMPTY));
+                } catch (ClusterException ex) {
+                    pending.complete(response(ex.code(), ex.getMessage(), ByteString.EMPTY));
                 } catch (Exception ex) {
                     pending.complete(response("FAILED", ex.getMessage() == null ? "存储维护操作失败" : ex.getMessage(), com.google.protobuf.ByteString.EMPTY));
                 }
@@ -411,7 +436,7 @@ public final class StorageServer implements AutoCloseable {
                     }
                     if (inbound.getMethod().equals("ops.shards")) {
                         var json = new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode().put("code", "OK");
-                        appendShards(json);
+                        appendShards(json, !inbound.getBody().toStringUtf8().equals("readiness"));
                         result.complete(response("OK", "", ByteString.copyFromUtf8(json.toString()))); return;
                     }
                     if (inbound.getMethod().startsWith("metadata.maintenance.") || inbound.getMethod().equals("metadata.transferLeader")) {
@@ -896,7 +921,7 @@ public final class StorageServer implements AutoCloseable {
     }
 
     /** 本机 Metadata 状态机里的分片身份，加上本机 Raft 进度。不向其他 Storage 发请求。 */
-    private void appendShards(com.fasterxml.jackson.databind.node.ObjectNode json) {
+    private void appendShards(com.fasterxml.jackson.databind.node.ObjectNode json, boolean includeUsage) {
         var shards = json.putArray("shards");
         try {
             var metadata = node.server().getDivision(GroupIds.metadata(config.clusterId()));
@@ -924,7 +949,7 @@ public final class StorageServer implements AutoCloseable {
                     shard.put("partId", spec.getPartId());
                     shard.put("term", info.getCurrentTerm());
                     shard.put("appliedIndex", info.getLastAppliedIndex());
-                    if (division.getStateMachine() instanceof RocksStateMachine dataMachine) {
+                    if (includeUsage && division.getStateMachine() instanceof RocksStateMachine dataMachine) {
                         var dataUsage = dataMachine.physicalUsage();
                         var usage = shard.putObject("physicalUsageBytes");
                         dataUsage.forEach(usage::put);
@@ -1389,15 +1414,65 @@ public final class StorageServer implements AutoCloseable {
 
     public static void main(String[] args) throws Exception {
         if (args.length != 1) throw new IllegalArgumentException("用法：java -jar cengyan-storage.jar storage.properties");
-        StorageServer server = new StorageServer(StorageConfig.load(Path.of(args[0])));
+        Path configFile = Path.of(args[0]).toAbsolutePath();
+        String invocation = System.getenv().getOrDefault("INVOCATION_ID", "");
+        StorageServer server = new StorageServer(StorageConfig.load(configFile), invocation,
+                cleanPreviousInvocation(configFile, invocation));
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try { server.close(); } catch (IOException ex) { System.err.println("Storage 关闭失败：" + ex.getMessage()); }
         }, "storage-shutdown"));
         new CountDownLatch(1).await();
     }
 
+    private static String cleanPreviousInvocation(Path configFile, String invocation) {
+        if (invocation.isEmpty()) return "";
+        Path file = configFile.resolveSibling("storage-stop.result");
+        try {
+            if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 256) return "";
+            return cleanInvocation(Files.readString(file), invocation);
+        } catch (IOException ex) {
+            return "";
+        }
+    }
+
+    static String cleanInvocation(String record, String current) {
+        String[] values = record.strip().split(" ", -1);
+        if (values.length != 4 || !values[0].matches("[0-9a-f]{32}") || values[0].equals(current)) return "";
+        if ((values[1].equals("success") && (values[2].equals("exited") && values[3].equals("0")
+                || values[2].equals("killed") && values[3].equals("TERM")))
+                || ((values[1].equals("success") || values[1].equals("exit-code"))
+                        && values[2].equals("exited") && values[3].equals("143"))) return values[0];
+        return "";
+    }
+
+    private void requireMaintenance(String maintenanceId) {
+        if (!maintenanceId.matches("[0-9a-f-]{36}") || !maintenanceGate.current(maintenanceId))
+            throw new ClusterException("CLUSTER_MAINTENANCE", "计划重启需要当前维护会话");
+    }
+
+    private void awaitWriteDrain() throws InterruptedException {
+        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (java.util.stream.Stream.of(writers, writeParticipants, importRequests)
+                .anyMatch(pool -> pool.getActiveCount() > 0 || !pool.getQueue().isEmpty())) {
+            if (System.nanoTime() - limit >= 0) throw new ClusterException("BUSY", "写入或导入尚未排空");
+            Thread.sleep(50);
+        }
+    }
+
+    private PreparedRestart validRestart() {
+        PreparedRestart prepared = preparedRestart;
+        if (prepared == null || System.nanoTime() - prepared.deadline() >= 0) return null;
+        try { return maintenanceGate.current(prepared.maintenanceId()) ? prepared : null; }
+        catch (RuntimeException ex) {
+            log.warn("无法确认计划重启维护状态 node={} cause={}", config.nodeId(), ex.toString());
+            return null;
+        }
+    }
+
     @Override public void close() throws IOException {
         if (!closed.compareAndSet(false, true)) return;
+        PreparedRestart planned = validRestart();
+        if (planned != null) node.beginPlannedStop();
         hostMetrics.close();
         if (dropCleanup != null) dropCleanup.close();
         rpc.close();
@@ -1419,25 +1494,25 @@ public final class StorageServer implements AutoCloseable {
         opsRequests.shutdownNow();
         metricsRequests.shutdownNow();
         admission.shutdownNow();
+        boolean workersStopped = true;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         try {
-            maintenance.awaitTermination(10, TimeUnit.SECONDS);
-            recovery.awaitTermination(10, TimeUnit.SECONDS);
-            recoveryWorkers.awaitTermination(10, TimeUnit.SECONDS);
-            topologyRecovery.awaitTermination(10, TimeUnit.SECONDS);
-            topologyWorkers.awaitTermination(10, TimeUnit.SECONDS);
-            coordinators.awaitTermination(10, TimeUnit.SECONDS);
-            writers.awaitTermination(10, TimeUnit.SECONDS);
-            writeParticipants.awaitTermination(10, TimeUnit.SECONDS);
-            dataRequests.awaitTermination(10, TimeUnit.SECONDS);
-            replicaRequests.awaitTermination(10, TimeUnit.SECONDS);
-            metadataRequests.awaitTermination(10, TimeUnit.SECONDS);
-            importRequests.awaitTermination(10, TimeUnit.SECONDS);
-            opsRequests.awaitTermination(10, TimeUnit.SECONDS);
-            metricsRequests.awaitTermination(10, TimeUnit.SECONDS);
-            admission.awaitTermination(10, TimeUnit.SECONDS);
-        } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+            var pools = java.util.List.of(maintenance, recovery, recoveryWorkers, topologyRecovery, topologyWorkers,
+                    coordinators, writers, writeParticipants, dataRequests, replicaRequests, metadataRequests,
+                    importRequests, opsRequests, metricsRequests, admission);
+            for (var pool : pools) {
+                long wait = planned == null ? TimeUnit.SECONDS.toNanos(10) : Math.max(0, deadline - System.nanoTime());
+                workersStopped &= pool.awaitTermination(wait, TimeUnit.NANOSECONDS);
+            }
+            if (planned != null) {
+                workersStopped &= joining.awaitTermination(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                workersStopped &= reconfigurers.awaitTermination(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            }
+        } catch (InterruptedException ex) { workersStopped = false; Thread.currentThread().interrupt(); }
         gateway.close();
-        node.close();
+        if (planned != null && !workersStopped) log.warn("计划停机后台任务未全部结束，将使用常规恢复 node={}", config.nodeId());
+        if (planned == null || !workersStopped) node.close();
+        else node.closePlanned(planned.maintenanceId(), maintenanceGate.bootId(), invocation, planned.applied());
     }
 
     private static ThreadPoolExecutor writePool(int threads, String name) {

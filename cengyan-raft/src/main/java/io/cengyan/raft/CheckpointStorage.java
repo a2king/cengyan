@@ -56,9 +56,11 @@ final class CheckpointStorage implements StateMachineStorage {
     @Override public synchronized void cleanupOldSnapshots(SnapshotRetentionPolicy policy) throws IOException {
         int keep = policy == null ? 1 : Math.max(1, policy.getNumSnapshotsRetained());
         List<Path> snaps = snapshots();
+        SnapshotInfo published = latest;
+        Path publishedDirectory = published == null ? null : published.getFiles().getFirst().getPath().getParent();
         snaps.sort(Comparator.comparingLong((Path path) -> termIndex(path).getIndex()).reversed());
         for (int i = keep; i < snaps.size(); i++) {
-            if (snaps.get(i).equals(live) || pins.containsKey(snaps.get(i))) continue;
+            if (snaps.get(i).equals(live) || snaps.get(i).equals(publishedDirectory) || pins.containsKey(snaps.get(i))) continue;
             deleteTree(snaps.get(i));
         }
     }
@@ -88,6 +90,22 @@ final class CheckpointStorage implements StateMachineStorage {
             if (newest == null || termIndex(snap).getIndex() > termIndex(newest).getIndex()) newest = snap;
         }
         if (newest != null) latest = describe(newest, termIndex(newest));
+    }
+
+    boolean reloadPublished(PlannedRestartReceipt.Group receipt) throws IOException {
+        TermIndex position = receipt.snapshot();
+        Path directory = stateMachineDir.toPath().resolve(name(position.getTerm(), position.getIndex()));
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isRegularFile(directory.resolve("CURRENT"), LinkOption.NOFOLLOW_LINKS)) return false;
+        SnapshotInfo verified = describe(directory, position, Long.MAX_VALUE, null, () -> false, true);
+        if (!PlannedRestartReceipt.snapshotFiles(verified).equals(receipt.files())) return false;
+        latest = verified;
+        return true;
+    }
+
+    boolean hasNewerSnapshot(long index) throws IOException {
+        return snapshots().stream().anyMatch(path -> termIndex(path).getIndex() > index
+                && Files.isRegularFile(path.resolve("CURRENT"), LinkOption.NOFOLLOW_LINKS));
     }
 
     /**
@@ -127,8 +145,9 @@ final class CheckpointStorage implements StateMachineStorage {
         }
     }
 
-    SnapshotInfo checksum(Path directory, TermIndex position, long bytesPerSecond) throws IOException {
-        return describe(directory, position, bytesPerSecond, latest);
+    SnapshotInfo checksum(Path directory, TermIndex position, long bytesPerSecond,
+                          java.util.function.BooleanSupplier canceled) throws IOException {
+        return describe(directory, position, bytesPerSecond, latest, canceled, false);
     }
 
     synchronized void publish(Path pending, SnapshotInfo verified) throws IOException {
@@ -136,10 +155,31 @@ final class CheckpointStorage implements StateMachineStorage {
         TermIndex position = verified.getTermIndex();
         Path directory = stateMachineDir.toPath().resolve(name(position.getTerm(), position.getIndex()));
         deleteTree(directory);
-        Files.move(pending, directory, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        try {
+            Files.move(pending, directory, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AccessDeniedException ex) {
+            if (!System.getProperty("os.name").startsWith("Windows")) throw ex;
+            publishWindowsLinks(pending, directory);
+        }
         var files = verified.getFiles().stream()
                 .map(file -> new FileInfo(directory.resolve(file.getPath().getFileName()), file.getFileDigest())).toList();
         latest = new FileListSnapshotInfo(files, position);
+    }
+
+    private static void publishWindowsLinks(Path pending, Path directory) throws IOException {
+        // Windows can deny a directory rename when RocksDB holds open handles to hard-linked SSTs.
+        // Link CURRENT last so recovery ignores the destination until all other files are present.
+        Files.createDirectory(directory);
+        try (var files = Files.list(pending)) {
+            for (Path file : files.toList()) {
+                if (!file.getFileName().toString().equals("CURRENT"))
+                    Files.createLink(directory.resolve(file.getFileName()), file);
+            }
+            Files.createLink(directory.resolve("CURRENT"), pending.resolve("CURRENT"));
+        } catch (IOException ex) {
+            try { deleteTree(directory); } catch (IOException cleanup) { ex.addSuppressed(cleanup); }
+            throw ex;
+        }
     }
 
     synchronized SnapshotInfo seal(long term, long index, long bytesPerSecond) throws IOException {
@@ -199,6 +239,11 @@ final class CheckpointStorage implements StateMachineStorage {
 
     private SnapshotInfo describe(Path directory, TermIndex position, long bytesPerSecond,
                                   SnapshotInfo previous) throws IOException {
+        return describe(directory, position, bytesPerSecond, previous, () -> false, false);
+    }
+
+    private SnapshotInfo describe(Path directory, TermIndex position, long bytesPerSecond, SnapshotInfo previous,
+                                  java.util.function.BooleanSupplier canceled, boolean checksumsOnly) throws IOException {
         var previousFiles = new java.util.HashMap<String, FileInfo>();
         if (previous != null) {
             for (FileInfo file : previous.getFiles()) {
@@ -208,20 +253,31 @@ final class CheckpointStorage implements StateMachineStorage {
         List<FileInfo> files = new ArrayList<>();
         long started = System.nanoTime();
         long read = 0;
+        byte[] buffer = null;
         try (var children = Files.list(directory)) {
             for (Path file : children.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).sorted().toList()) {
+                checkCanceled(canceled);
                 String filename = file.getFileName().toString();
                 if (filename.endsWith(MD5FileUtil.MD5_SUFFIX) || filename.endsWith(MD5FileUtil.MD5_SUFFIX + ".tmp")) continue;
                 MD5Hash digest = storedDigest(file);
                 if (digest == null) {
+                    if (checksumsOnly) throw new IOException("快照缺少校验值：" + file.getFileName());
                     FileInfo old = previousFiles.get(filename);
                     // SST 不可变。只复用同一 inode 的校验值，同名新文件仍重新校验。
                     if (filename.endsWith(".sst") && old != null && sameFile(file, old.getPath())) {
                         digest = old.getFileDigest();
                     } else {
-                        digest = MD5FileUtil.computeMd5ForFile(file.toFile());
-                        read += Files.size(file);
-                        pace(read, started, bytesPerSecond);
+                        if (buffer == null) buffer = new byte[1024 * 1024];
+                        var md5 = md5();
+                        try (var input = Files.newInputStream(file)) {
+                            int count;
+                            while ((count = input.read(buffer)) != -1) {
+                                md5.update(buffer, 0, count);
+                                read += count;
+                                pace(read, started, bytesPerSecond, canceled);
+                            }
+                        }
+                        digest = MD5Hash.newInstance(md5.digest());
                     }
                     MD5FileUtil.saveMD5File(file.toFile(), digest);
                 }
@@ -237,6 +293,11 @@ final class CheckpointStorage implements StateMachineStorage {
         catch (java.nio.file.NoSuchFileException ex) { return false; }
     }
 
+    private static java.security.MessageDigest md5() {
+        try { return java.security.MessageDigest.getInstance("MD5"); }
+        catch (java.security.NoSuchAlgorithmException ex) { throw new IllegalStateException(ex); }
+    }
+
     private static MD5Hash storedDigest(Path file) {
         File digest = new File(file.toFile().getPath() + MD5FileUtil.MD5_SUFFIX);
         if (!digest.isFile()) return null;
@@ -244,12 +305,21 @@ final class CheckpointStorage implements StateMachineStorage {
         catch (IOException ex) { return null; }
     }
 
-    private static void pace(long read, long started, long bytesPerSecond) throws IOException {
-        if (bytesPerSecond <= 0 || bytesPerSecond == Long.MAX_VALUE) return;
-        long target = (long) ((double) read * 1_000_000_000L / bytesPerSecond);
-        long wait = target - (System.nanoTime() - started);
-        if (wait > 0) LockSupport.parkNanos(wait);
-        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("快照校验被取消");
+    private static void pace(long read, long started, long bytesPerSecond,
+                             java.util.function.BooleanSupplier canceled) throws IOException {
+        long target = bytesPerSecond <= 0 || bytesPerSecond == Long.MAX_VALUE
+                ? 0 : (long) ((double) read * 1_000_000_000L / bytesPerSecond);
+        for (;;) {
+            checkCanceled(canceled);
+            long wait = target - (System.nanoTime() - started);
+            if (wait <= 0) return;
+            LockSupport.parkNanos(Math.min(wait, 50_000_000L));
+        }
+    }
+
+    private static void checkCanceled(java.util.function.BooleanSupplier canceled) throws IOException {
+        if (canceled.getAsBoolean() || Thread.currentThread().isInterrupted())
+            throw new java.io.InterruptedIOException("快照校验被取消");
     }
 
     static void deleteTree(Path path) throws IOException {

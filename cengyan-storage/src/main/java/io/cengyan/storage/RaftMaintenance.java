@@ -36,8 +36,14 @@ final class RaftMaintenance {
 
     String bootId() { return boot; }
 
+    boolean current(String maintenanceId) {
+        ClusterMaintenance.State state = ClusterMaintenance.read(storage);
+        return state != null && state.id().equals(maintenanceId);
+    }
+
     void tick() {
         node.pauseUntrustedElections();
+        node.sealDeferredSnapshots();
         ByteString raw = storage.get(0, 0, ClusterMaintenance.KEY);
         ClusterMaintenance.State state = ClusterMaintenance.state(raw);
         if (state == null) return;

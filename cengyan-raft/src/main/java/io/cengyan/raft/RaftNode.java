@@ -5,6 +5,7 @@ import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.protocol.*;
 import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.storage.RaftStorage;
 import org.apache.ratis.util.TimeDuration;
 import java.io.IOException;
@@ -12,6 +13,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
@@ -21,6 +23,7 @@ import java.util.function.BooleanSupplier;
 
 /** 一台机器的 Multi-Raft 宿主，不打开其它节点的数据目录。 */
 public final class RaftNode implements AutoCloseable {
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(RaftNode.class.getName());
     private final String clusterId;
     private final Path storageRoot;
     private final RaftGroupId metadataGroupId;
@@ -55,6 +58,12 @@ public final class RaftNode implements AutoCloseable {
      */
     public RaftNode(String clusterId, String nodeId, String host, int port, Path directory,
                     RaftGroup bootstrapGroup, RaftSettings settings, boolean metadataOnly, String bindHost) throws IOException {
+        this(clusterId, nodeId, host, port, directory, bootstrapGroup, settings, metadataOnly, bindHost, "");
+    }
+
+    public RaftNode(String clusterId, String nodeId, String host, int port, Path directory,
+                    RaftGroup bootstrapGroup, RaftSettings settings, boolean metadataOnly, String bindHost,
+                    String cleanPreviousInvocation) throws IOException {
         this.clusterId = clusterId;
         this.storageRoot = directory.toAbsolutePath().normalize();
         this.metadataGroupId = bootstrapGroup.getGroupId();
@@ -73,6 +82,7 @@ public final class RaftNode implements AutoCloseable {
             if (ownerLock == null) throw new IOException("Storage 数据目录已被其他进程使用");
         } catch (IOException | RuntimeException ex) { ownerChannel.close(); throw ex; }
         try {
+        var restartReceipts = PlannedRestartReceipt.consume(root, cleanPreviousInvocation, clusterId, nodeId);
         // 上次进程没清完的已删除 Group，先改名再启动，避免 Ratis 把它重新打开。
         relocatePending(root);
         if (metadataOnly && Files.exists(root.resolve("raft"))) {
@@ -101,8 +111,15 @@ public final class RaftNode implements AutoCloseable {
                 .setGroup(bootstrapGroup).setProperties(properties).setOption(RaftStorage.StartupOption.RECOVER)
                 .setStateMachineRegistry(id -> {
                     if (metadataOnly && !id.equals(bootstrapGroup.getGroupId())) throw new IllegalStateException("重建模式禁止打开 Data Raft Group");
-                    return machines.computeIfAbsent(id, ignored -> new RocksStateMachine(snapshotRate, bootstrapCheckpoints.get(id),
-                            asyncSnapshotSeal && !id.equals(metadataGroupId) ? snapshotSealer : null));
+                    return machines.computeIfAbsent(id, ignored -> {
+                        boolean data = !id.equals(metadataGroupId);
+                        var receipt = data && bootstrapCheckpoints.get(id) == null
+                                ? restartReceipts.get(id.getUuid().toString()) : null;
+                        var machine = new RocksStateMachine(snapshotRate, bootstrapCheckpoints.get(id),
+                                data && asyncSnapshotSeal ? snapshotSealer : null);
+                        if (receipt != null) machine.plannedStartup(receipt, snapshotSealer);
+                        return machine;
+                    });
                 }).build();
         try { server.start(); }
         catch (IOException | RuntimeException ex) {
@@ -319,6 +336,17 @@ public final class RaftNode implements AutoCloseable {
     /** 本进程已经打开的分片状态机。导入心跳和暂存清理会逐个访问。 */
     public java.util.Collection<RocksStateMachine> importMachines() { return java.util.List.copyOf(machines.values()); }
 
+    public Map<RaftGroupId, TermIndex> flushForPlannedRestart() throws IOException {
+        var data = new java.util.HashMap<RaftGroupId, TermIndex>();
+        for (var entry : machines.entrySet()) {
+            TermIndex applied = entry.getValue().flushForPlannedRestart();
+            if (!entry.getKey().equals(metadataGroupId)) data.put(entry.getKey(), applied);
+        }
+        return Map.copyOf(data);
+    }
+
+    public void sealDeferredSnapshots() { machines.values().forEach(RocksStateMachine::sealDeferredSnapshot); }
+
     private Optional<Path> quarantine(RaftGroupId groupId) throws IOException {
         Path raftRoot = raftRoot();
         Path live = liveDirectory(groupId);
@@ -457,13 +485,75 @@ public final class RaftNode implements AutoCloseable {
         }
     }
     @Override public void close() throws IOException {
-        try { server.close(); }
+        closePlanned("", "", "", Map.of());
+    }
+
+    public void beginPlannedStop() {
+        machines.forEach((group, machine) -> {
+            if (!group.equals(metadataGroupId)) machine.beginPlannedStop();
+        });
+    }
+
+    public void closePlanned(String maintenance, String boot, String invocation,
+                             Map<RaftGroupId, TermIndex> prepared) throws IOException {
+        var participants = new java.util.HashMap<RaftGroupId, RocksStateMachine>();
+        var logStarts = new java.util.HashMap<RaftGroupId, Long>();
+        if (!maintenance.isEmpty()) {
+            machines.forEach((group, machine) -> {
+                if (group.equals(metadataGroupId)) return;
+                participants.put(group, machine);
+                machine.beginPlannedStop();
+                try { logStarts.put(group, server.getDivision(group).getRaftLog().getStartIndex()); }
+                catch (IOException ex) { /* fall back for this group */ }
+            });
+        }
+        boolean stopped = false;
+        try {
+            server.close();
+            stopped = true;
+        }
         finally {
             snapshotSealer.shutdownNow();
             try {
                 while (!snapshotSealer.isTerminated()) snapshotSealer.awaitTermination(1, TimeUnit.SECONDS);
+                if (stopped && !invocation.isEmpty() && participants.keySet().equals(prepared.keySet())) {
+                    writeRestartReceipt(maintenance, boot, invocation, prepared, participants, logStarts);
+                }
             } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
             finally { if (ownerLock.isValid()) ownerLock.release(); ownerChannel.close(); }
         }
+    }
+
+    private void writeRestartReceipt(String maintenance, String boot, String invocation,
+                                     Map<RaftGroupId, TermIndex> prepared,
+                                     Map<RaftGroupId, RocksStateMachine> participants,
+                                     Map<RaftGroupId, Long> logStarts) throws IOException {
+        if (participants.isEmpty()) return;
+        var groups = new java.util.HashMap<RaftGroupId, PlannedRestartReceipt.Group>();
+        for (var entry : participants.entrySet()) {
+            RaftGroupId id = entry.getKey();
+            var machine = entry.getValue();
+            TermIndex applied = machine.closedPosition();
+            TermIndex flushed = prepared.get(id);
+            if (applied == null || applied.getIndex() < flushed.getIndex()
+                    || (applied.getIndex() == flushed.getIndex() && !applied.equals(flushed))) return;
+            var snapshot = machine.getStateMachineStorage().getLatestSnapshot();
+            if (snapshot == null || snapshot.getIndex() > applied.getIndex()
+                    || (snapshot.getIndex() == applied.getIndex() && !snapshot.getTermIndex().equals(applied))
+                    || (snapshot.getIndex() < applied.getIndex() && !coversNextIndex(logStarts.get(id), snapshot.getIndex()))) continue;
+            Path current = storageRoot.resolve("raft").resolve(id.getUuid().toString()).resolve("current");
+            try {
+                groups.put(id, new PlannedRestartReceipt.Group(applied, snapshot.getTermIndex(),
+                        PlannedRestartReceipt.snapshotFiles(snapshot), PlannedRestartReceipt.logFiles(current)));
+            } catch (IOException ex) {
+                LOG.warning("记录分片重启凭证失败 " + id + "：" + ex.getMessage());
+            }
+        }
+        if (!groups.isEmpty()) PlannedRestartReceipt.write(storageRoot, invocation, clusterId, server.getId().toString(),
+                maintenance, boot, groups);
+    }
+
+    private static boolean coversNextIndex(Long logStart, long snapshotIndex) {
+        return logStart != null && logStart >= 0 && logStart <= snapshotIndex + 1;
     }
 }

@@ -102,6 +102,11 @@ public final class RocksStateMachine extends BaseStateMachine {
     private long snapshotRetryAfter = System.nanoTime();
     private final Path bootstrapCheckpoint;
     private volatile boolean untrusted;
+    private volatile boolean plannedStop;
+    private volatile TermIndex closedPosition;
+    private PlannedRestartReceipt.Group plannedStartup;
+    private volatile java.util.concurrent.Executor deferredSnapshotExecutor;
+    private boolean deferredSnapshotPublished;
     private volatile TermIndex restoredPosition = TermIndex.INITIAL_VALUE;
     private Path untrustedMarker;
     /** 图空间已经删除。新的导入和查询直接拒绝；正在进行的调用结束于关闭数据库之前。 */
@@ -219,6 +224,23 @@ public final class RocksStateMachine extends BaseStateMachine {
         dbLock.writeLock().lock();
         try { flushHeld(); }
         finally { dbLock.writeLock().unlock(); }
+    }
+
+    TermIndex flushForPlannedRestart() throws IOException {
+        dbLock.writeLock().lock();
+        try {
+            if (db == null || untrusted || dropping) throw new IOException("本地分片不可用于计划重启");
+            flushAll();
+            return getLastAppliedTermIndex();
+        }
+        finally { dbLock.writeLock().unlock(); }
+    }
+
+    void beginPlannedStop() { plannedStop = true; }
+    TermIndex closedPosition() { return closedPosition; }
+    void plannedStartup(PlannedRestartReceipt.Group startup, java.util.concurrent.Executor executor) {
+        plannedStartup = startup;
+        deferredSnapshotExecutor = executor;
     }
 
     /** @return 本次删掉的会话数 */
@@ -361,6 +383,8 @@ public final class RocksStateMachine extends BaseStateMachine {
     @Override public StateMachineStorage getStateMachineStorage() { return storage; }
 
     private void restore() throws IOException {
+        PlannedRestartReceipt.Group receipt = plannedStartup;
+        plannedStartup = null;
         dbLock.writeLock().lock();
         try { closeDatabase(); }
         finally { dbLock.writeLock().unlock(); }
@@ -391,11 +415,28 @@ public final class RocksStateMachine extends BaseStateMachine {
             EntityCountStore.initialize(db, writes);
             setLastAppliedTermIndex(position);
             restoredPosition = position;
+            boolean resumed = adopted == null && !create && resumePlanned(position, receipt);
+            if (!resumed || position.equals(receipt.snapshot()) || !storage.hasNewerSnapshot(receipt.snapshot().getIndex()))
+                deferredSnapshotExecutor = null;
             if (adopted != null) storage.capture(db, adopted.getTerm(), adopted.getIndex(), snapshotBytesPerSecond);
-            else storage.reload();
+            else if (resumed) {
+                LOG.info("计划内重启已复用已封存快照 group=" + getGroupId() + " applied=" + position.getIndex());
+            } else storage.reload();
         } catch (RocksDBException | IOException | RuntimeException ex) {
             closeDatabase();
             throw new IOException("无法恢复分片状态机", ex);
+        }
+    }
+
+    private boolean resumePlanned(TermIndex applied, PlannedRestartReceipt.Group receipt) {
+        if (receipt == null || untrusted || !applied.equals(receipt.applied())
+                || receipt.snapshot().getIndex() > applied.getIndex()) return false;
+        try {
+            return receipt.logFiles().equals(PlannedRestartReceipt.logFiles(stateDirectory.getParent().resolve("current")))
+                    && storage.reloadPublished(receipt);
+        } catch (IOException ex) {
+            LOG.warning("正常重启凭证未通过本地检查 group=" + getGroupId() + "：" + ex.getMessage());
+            return false;
         }
     }
 
@@ -676,30 +717,48 @@ public final class RocksStateMachine extends BaseStateMachine {
     }
 
     @Override public long takeSnapshot() throws IOException {
-        if (snapshotExecutor == null) return takeSnapshotSynchronously();
+        if (plannedStop) return -1;
         synchronized (snapshotLock) {
+            var executor = snapshotExecutor == null ? deferredSnapshotExecutor : snapshotExecutor;
+            if (executor == null) return takeSnapshotSynchronously();
             if (!canSnapshot()) return -1;
             var published = storage.getLatestSnapshot();
             if (published != null && published.getIndex() > reportedSnapshotIndex) {
                 reportedSnapshotIndex = published.getIndex();
+                if (deferredSnapshotPublished) deferredSnapshotExecutor = null;
                 return reportedSnapshotIndex;
             }
-            if (snapshotInProgress || System.nanoTime() - snapshotRetryAfter < 0
-                    || getLastAppliedTermIndex().getIndex() <= reportedSnapshotIndex) return -1;
-            long generation = snapshotGeneration;
-            snapshotInProgress = true;
-            try { snapshotExecutor.execute(() -> sealBackgroundSnapshot(generation)); }
-            catch (java.util.concurrent.RejectedExecutionException ex) {
-                snapshotInProgress = false;
-                snapshotRetryAfter = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(250);
-            }
+            enqueueSnapshot(executor);
             // Ratis only advances its snapshot index and purges logs for a completed snapshot.
             return -1;
         }
     }
 
+    void sealDeferredSnapshot() {
+        if (deferredSnapshotExecutor == null) return;
+        synchronized (snapshotLock) {
+            if (deferredSnapshotExecutor != null && !deferredSnapshotPublished && canSnapshot()) {
+                enqueueSnapshot(deferredSnapshotExecutor);
+            }
+        }
+    }
+
+    /** Caller holds snapshotLock. */
+    private void enqueueSnapshot(java.util.concurrent.Executor executor) {
+        var published = storage.getLatestSnapshot();
+        if (snapshotInProgress || System.nanoTime() - snapshotRetryAfter < 0
+                || getLastAppliedTermIndex().getIndex() <= (published == null ? -1 : published.getIndex())) return;
+        long generation = snapshotGeneration;
+        snapshotInProgress = true;
+        try { executor.execute(() -> sealBackgroundSnapshot(generation)); }
+        catch (java.util.concurrent.RejectedExecutionException ex) {
+            snapshotInProgress = false;
+            snapshotRetryAfter = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(250);
+        }
+    }
+
     private boolean canSnapshot() {
-        return !snapshotSuspended && !dropping && !untrusted
+        return !plannedStop && !snapshotSuspended && !dropping && !untrusted
                 && getLifeCycle().getCurrentState() == org.apache.ratis.util.LifeCycle.State.RUNNING;
     }
 
@@ -726,9 +785,12 @@ public final class RocksStateMachine extends BaseStateMachine {
                     pending = storage.stage(db, position);
                 } finally { dbLock.writeLock().unlock(); }
             }
-            var verified = storage.checksum(pending, position, snapshotBytesPerSecond);
+            var verified = storage.checksum(pending, position, snapshotBytesPerSecond, () -> plannedStop);
             synchronized (snapshotLock) {
-                if (canSnapshot() && generation == snapshotGeneration) storage.publish(pending, verified);
+                if (canSnapshot() && generation == snapshotGeneration) {
+                    storage.publish(pending, verified);
+                    deferredSnapshotPublished = deferredSnapshotExecutor != null;
+                }
             }
         } catch (IOException | RocksDBException | RuntimeException ex) {
             synchronized (snapshotLock) {
@@ -748,21 +810,30 @@ public final class RocksStateMachine extends BaseStateMachine {
         if (rebuildOnly) throw new IOException("重建分片不生成快照");
         synchronized (snapshotLock) {
             final TermIndex position;
+            final Path pending;
             dbLock.writeLock().lock();
             try {
                 // Data Group 被删除/隔离后，Ratis 可能仍触发一次已排队的快照回调。
                 // 此时数据库句柄已关闭，不能再调用 RocksDB Checkpoint。
-                if (db == null || dropping || untrusted) return -1;
+                if (db == null || dropping || untrusted || plannedStop) return -1;
                 flushHeld();
                 position = getLastAppliedTermIndex();
                 if (position.getIndex() < 0) return -1;
                 var current = storage.getLatestSnapshot();
                 if (current != null && current.getIndex() == position.getIndex()) return position.getIndex();
-                storage.link(db, position.getTerm(), position.getIndex());
+                pending = storage.stage(db, position);
             } catch (RocksDBException ex) {
                 throw new IOException("无法创建 RocksDB Checkpoint", ex);
             } finally { dbLock.writeLock().unlock(); }
-            storage.seal(position.getTerm(), position.getIndex(), snapshotBytesPerSecond);
+            try {
+                var verified = storage.checksum(pending, position, snapshotBytesPerSecond, () -> plannedStop);
+                if (plannedStop) return -1;
+                storage.publish(pending, verified);
+            }
+            catch (InterruptedIOException ex) {
+                if (plannedStop) return -1;
+                throw ex;
+            } finally { CheckpointStorage.deleteTree(pending); }
             return position.getIndex();
         }
     }
@@ -1222,8 +1293,14 @@ public final class RocksStateMachine extends BaseStateMachine {
         finally { dbLock.writeLock().unlock(); }
     }
     private void closeHeld() {
+        TermIndex durable = null;
         if (!rebuildOnly) {
-            try { flushHeld(); }
+            try {
+                if (plannedStop && db != null && !dropping && !untrusted) {
+                    flushAll();
+                    durable = getLastAppliedTermIndex();
+                } else flushHeld();
+            }
             catch (IOException ex) { LOG.warning("关闭前刷盘失败：" + ex.getMessage()); }
         }
         closeDatabase();
@@ -1232,5 +1309,6 @@ public final class RocksStateMachine extends BaseStateMachine {
             getLifeCycle().transition(org.apache.ratis.util.LifeCycle.State.CLOSING);
             getLifeCycle().transition(org.apache.ratis.util.LifeCycle.State.CLOSED);
         }
+        if (plannedStop && durable != null) closedPosition = durable;
     }
 }
