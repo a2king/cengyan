@@ -174,7 +174,7 @@ public final class RemoteQueryEngine {
                 || statement instanceof Stmt.CreateType || statement instanceof Stmt.AlterType
                 || statement instanceof Stmt.CreateIndex || statement instanceof Stmt.DropIndex
                 || statement instanceof Stmt.DropType) && queryScope == null) {
-            queryScope = data.readScope(graph.getId());
+            queryScope = isSingleEntityRead(statement, eval) ? data.singleEntityReadScope(graph) : data.readScope(graph.getId());
         }
         if (statement instanceof Stmt.Call call) return procedure(graph, call, eval, canceled);
         if (statement instanceof Stmt.Explain || statement instanceof Stmt.ExplainQuery) {
@@ -1335,6 +1335,20 @@ public final class RemoteQueryEngine {
      * 起点或终点的 ID 候选：节点模式里的 {id: ...}，以及 WHERE 里 AND 连接的 id(v) = c、v.id = c、id(v) IN [...]、v.id IN $list。
      * 有多个来源时取交集。拿不到时返回 null，表示只能扫描。
      */
+    private static boolean isSingleEntityRead(Stmt statement, ExprEval eval) {
+        if (!(statement instanceof Stmt.Match match) || match.edge() != null || match.target() != null
+                || match.pathVariable() != null || match.where() != null || match.skip() != null || match.limit() != null
+                || match.distinct() || !match.orderBy().isEmpty() || match.items().size() != 1) return false;
+        var source = match.source();
+        if (source.typeName() == null || source.typeName().isBlank() || source.where() != null
+                || source.properties().size() != 1 || !(match.items().getFirst().expr() instanceof Expr.Variable variable)
+                || !variable.name().equals(source.variable())) return false;
+        var id = source.properties().getFirst();
+        if (!id.name().equals("id") || !(id.value() instanceof Expr.Param || id.value() instanceof Expr.Literal)) return false;
+        Object value = eval.eval(id.value());
+        return value instanceof String || value instanceof Number;
+    }
+
     static List<Object> idCandidates(Stmt.NodePat node, Expr where, ExprEval eval) {
         List<Object> result = null;
         Object own = property(node.properties(), "id", eval);
