@@ -49,6 +49,7 @@ class IndexDropCleanupTest {
             assertEquals(1, data.put("seed", "Idx", List.of(node), false, Duration.ofSeconds(30)).affected());
             data.createUniqueIndex("index-req", "Idx", IndexDefinition.newBuilder().setName("by-name").setNode(true)
                     .setTypeName("Company").setUnique(true).addProperties("name").build());
+            data.rebuildIndex("index-rebuild", "Idx", "by-name");
             assertEquals(1, catalog.graph("Idx").getIndexesList().size());
             assertEquals("OK", data.dropIndex("index-drop", "Idx", "by-name").getState().equals("ACTIVE") ? "OK" : "GRAPH_STATE");
             assertTrue(catalog.graph("Idx").getIndexesList().isEmpty(), "删除请求返回时索引已不在 Catalog");
@@ -82,6 +83,7 @@ class IndexDropCleanupTest {
                     false, Duration.ofSeconds(30));
             data.createUniqueIndex("lease-req", "Lease", IndexDefinition.newBuilder().setName("by-name").setNode(true)
                     .setTypeName("Company").setUnique(true).addProperties("name").build());
+            data.rebuildIndex("lease-rebuild", "Lease", "by-name");
             // 删除前签发的租约属于旧版本；删除请求本身会把版本 +1。
             long oldVersion = catalog.graph("Lease").getSchemaVersion();
             data.dropIndex("lease-drop", "Lease", "by-name");

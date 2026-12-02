@@ -58,6 +58,7 @@ final class ExprEval {
                 forbidReference();
                 yield field(prop.variable(), prop.field());
             }
+            case Expr.Field field -> fieldOf(eval(field.value()), field.name());
             case Expr.Call call -> {
                 forbidReference();
                 yield call(call);
@@ -180,6 +181,16 @@ final class ExprEval {
             return null;
         }
         return slot.props.get(name);
+    }
+
+    private static Object fieldOf(Object value, String name) {
+        if (value == null) return null;
+        if (value instanceof Map<?, ?> fields) {
+            if (fields.containsKey(name)) return fields.get(name);
+            if (fields.get("properties") instanceof Map<?, ?> properties) return properties.get(name);
+            return null;
+        }
+        throw new CengyanException(ErrorCode.TYPE_MISMATCH, "这个值不能取属性");
     }
 
     private Slot slot(String name) {
@@ -877,7 +888,7 @@ final class ExprEval {
         throw new CengyanException(ErrorCode.TYPE_MISMATCH, "这个值不能取下标");
     }
 
-    private Object cast(Object value, String type) {
+    static Object cast(Object value, String type) {
         if (value == null) {
             return null;
         }

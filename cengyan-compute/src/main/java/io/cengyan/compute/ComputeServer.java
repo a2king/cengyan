@@ -260,7 +260,7 @@ public final class ComputeServer implements AutoCloseable {
                     }
                     if (op.equals("admin")) {
                         String command = request.path("command").asText();
-                        if (Set.of("addStorage", "addCompute", "setPartCount", "rebuildIndex").contains(command)) {
+                        if (Set.of("addStorage", "addCompute", "setPartCount").contains(command)) {
                             throw new ClusterException("UNSUPPORTED", "旧单机管理命令已移除；新增节点请在目标机器配置角色并启动自动 Join，分片数建图后固定");
                         }
                         if (command.equals("drainCompute") || command.equals("resumeCompute")) {
@@ -319,7 +319,7 @@ public final class ComputeServer implements AutoCloseable {
                     long remainingNanos = deadline - System.nanoTime();
                     if (remainingNanos <= 0) throw new ClusterException("QUERY_TIMEOUT", "请求在入口校验期间已超时");
                     if (request.hasNonNull("graph") && !request.path("graph").asText().isBlank()
-                            && requiresCurrentGraph(op, request.path("query").asText(""))) {
+                            && requiresSchemaLease(op, request.path("query").asText(""))) {
                         String graphName = request.path("graph").asText();
                         // 建表会推进 schema 版本。只有不会改 schema 的批量写入才复用租约。
                         if (!op.equals("bulkInsert")) schemaLeases.remove(graphName);
@@ -355,12 +355,20 @@ public final class ComputeServer implements AutoCloseable {
         return response;
     }
 
-    /** 目录语句不读取当前图。会话里残留的已删除图不能挡住建图和列表刷新。 */
-    static boolean requiresCurrentGraph(String op, String query) {
+    /** 只读目录的语句直接读取 Metadata，无需为数据访问申请 Schema 租约。 */
+    static boolean requiresSchemaLease(String op, String query) {
         if ("createGraph".equals(op)) return false;
         if (!"execute".equals(op)) return true;
-        String text = query == null ? "" : query.stripLeading().toUpperCase(Locale.ROOT);
-        return !(text.startsWith("CREATE GRAPH") || text.startsWith("CREATE PROPERTY GRAPH") || text.startsWith("SHOW GRAPHS") || text.startsWith("SHOW ALIASES"));
+        try {
+            var statements = Gql.parseAll(query);
+            if (statements.size() != 1) return true;
+            Stmt statement = statements.getFirst();
+            if (statement instanceof Stmt.UseQuery use) statement = use.body();
+            return !(statement instanceof Stmt.CreateGraph || statement instanceof Stmt.Show
+                    || statement instanceof Stmt.Describe || statement instanceof Stmt.Use);
+        } catch (io.cengyan.parser.ParseException ex) {
+            return true;
+        }
     }
 
     private final ConcurrentMap<String, SchemaLease> schemaLeases = new ConcurrentHashMap<>();
@@ -601,6 +609,10 @@ public final class ComputeServer implements AutoCloseable {
             ObjectNode response = ok();
             if (!answer.getBody().isEmpty()) response.set("job", JSON.readTree(answer.getBody().toByteArray()));
             return response;
+        }
+        if (op.equals("admin") && request.path("command").asText().equals("rebuildIndex")) {
+            GraphDefinition rebuilt = graph.rebuildIndex(id, graphName, request.path("index").asText());
+            return ok().put("rowsAffected", 1).put("state", rebuilt.getState());
         }
         if (op.equals("admin") && request.path("command").asText().equals("replicaStatus")) {
             ObjectNode response = ok();

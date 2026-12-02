@@ -61,9 +61,11 @@ class GraphTransactionsTest {
             var uniqueGraph = catalog.addType("unique-type", "Unique", TypeDefinition.newBuilder().setName("Company").setNode(true)
                     .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true)).build());
             data.put("unique-seed", "Unique", List.of(a, b.toBuilder().putProperties("name", EntityCodec.value("A")).build()), false, Duration.ofSeconds(30));
-            var duplicateIndex = assertThrows(ClusterException.class, () -> data.createUniqueIndex("duplicate-index", "Unique",
-                    IndexDefinition.newBuilder().setName("duplicate-name").setNode(true).setTypeName("Company").setUnique(true).addProperties("name").build()));
+            data.createUniqueIndex("duplicate-index", "Unique",
+                    IndexDefinition.newBuilder().setName("duplicate-name").setNode(true).setTypeName("Company").setUnique(true).addProperties("name").build());
+            var duplicateIndex = assertThrows(ClusterException.class, () -> data.rebuildIndex("duplicate-rebuild", "Unique", "duplicate-name"));
             assertEquals("UNIQUE_VIOLATION", duplicateIndex.code());
+            data.dropIndex("duplicate-drop", "Unique", "duplicate-name");
             assertEquals("ACTIVE", catalog.graph("Unique").getState());
             assertNotNull(data.get(uniqueGraph, true, EntityCodec.value("b"), data.readScope(uniqueGraph.getId())));
             for (int part = 0; part < uniqueGraph.getPartitions(); part++)
@@ -71,6 +73,7 @@ class GraphTransactionsTest {
             data.put("unique-fix", "Unique", List.of(b), false, Duration.ofSeconds(30));
             data.createUniqueIndex("unique-index", "Unique", IndexDefinition.newBuilder().setName("company-name").setNode(true).setTypeName("Company")
                     .setUnique(true).addProperties("name").build());
+            data.rebuildIndex("unique-rebuild", "Unique", "company-name");
             data.put("unique-first", "Unique", List.of(a), false, Duration.ofSeconds(30));
             var duplicate = b.toBuilder().putProperties("name", EntityCodec.value("A")).build();
             var uniqueConflict = assertThrows(ClusterException.class, () -> data.put("unique-second", "Unique", List.of(duplicate), false, Duration.ofSeconds(30)));
@@ -80,12 +83,13 @@ class GraphTransactionsTest {
             var alteredContent = a.toBuilder().putProperties("name", EntityCodec.value("DIFFERENT")).build();
             assertEquals("REQUEST_CONFLICT", assertThrows(ClusterException.class, () -> data.put("unique-first", "Unique", List.of(alteredContent), false, Duration.ofSeconds(30))).code());
             data.dropIndex("drop-index", "Unique", "company-name");
-            assertTrue(catalog.graph("Unique").getIndexesList().isEmpty());
+            assertTrue(catalog.graph("Unique").getIndexesList().isEmpty(), catalog.graph("Unique").getIndexesList().toString());
             // 删除请求重放必须返回同一结果，不能再次推进 Schema 版本。
             long droppedVersion = catalog.graph("Unique").getSchemaVersion();
             assertEquals(droppedVersion, data.dropIndex("drop-index", "Unique", "company-name").getSchemaVersion());
             data.createUniqueIndex("recreate-index", "Unique", IndexDefinition.newBuilder().setName("company-name").setNode(true)
                     .setTypeName("Company").setUnique(true).addProperties("name").build());
+            data.rebuildIndex("recreate-rebuild", "Unique", "company-name");
             var oldDefinition = catalog.graph("Company");
             var removed = oldDefinition.toBuilder().clearTypes();
             for (TypeDefinition type : oldDefinition.getTypesList()) removed.addTypes(type.getNode() ? type.toBuilder().clearProperties().build() : type);

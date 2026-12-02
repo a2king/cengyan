@@ -111,8 +111,7 @@ public final class CengyanClient {
         options.session = session;
         ScheduledExecutorService heartbeat = daemonScheduler("import-heartbeat");
         ScheduledExecutorService reporter = daemonScheduler("import-progress");
-        try (LineClient client = LineClient.connect(options.nodes)) {
-            client.login(options.username, options.password);
+        try (LineClient client = LineClient.connect(options.nodes, options.username, options.password)) {
             JsonNode plan = client.call(JSON.createObjectNode().put("op", "importPlan").put("graph", options.graph)
                     .put("node", options.node).put("type", options.typeName), 60_000);
             // 心跳一直发到导入结束：归并可能要几分钟，暂存区 30 分钟收不到心跳就会被删掉。
@@ -128,9 +127,8 @@ public final class CengyanClient {
             try {
                 BlockingQueue<LineClient> idle = new ArrayBlockingQueue<>(options.threads);
                 for (int i = 0; i < options.threads; i++) {
-                    LineClient extra = LineClient.connect(options.nodes);
+                    LineClient extra = LineClient.connect(options.nodes, options.username, options.password);
                     connections.add(extra);
-                    extra.login(options.username, options.password);
                     idle.add(extra);
                 }
                 long phaseStart = System.currentTimeMillis();
@@ -377,6 +375,7 @@ public final class CengyanClient {
     /** 集群暂时忙、超时、换主、连接断开可以重试；导入内容和参数错误不重试。 */
     static boolean retryable(String message) {
         if (message == null || message.isBlank()) return true;
+        if (message.equals("UNAUTHENTICATED") || message.startsWith("UNAUTHENTICATED ")) return false;
         for (String code : List.of("FAILED", "BUSY", "QUEUE_TIMEOUT", "QUERY_TIMEOUT", "GROUP_UNAVAILABLE", "NOT_LEADER", "REPLICA_UNTRUSTED")) {
             if (message.startsWith(code + " ") || message.equals(code)) return true;
         }
@@ -385,9 +384,7 @@ public final class CengyanClient {
 
     private static LineClient reconnect(LineClient dead, Options options) throws Exception {
         closeQuietly(dead);
-        LineClient client = LineClient.connect(options.nodes);
-        client.login(options.username, options.password);
-        return client;
+        return LineClient.connect(options.nodes, options.username, options.password);
     }
 
     private static void closeQuietly(LineClient client) {
@@ -690,47 +687,75 @@ public final class CengyanClient {
         private final Socket socket;
         private final BufferedWriter writer;
         private final BufferedReader reader;
-        private String token = "";
+        private final String user;
+        private final String password;
+        private String token;
         /** 请求发出后没有读完响应：连接上可能还有一条迟到的响应，不能再用。 */
         private volatile boolean poisoned;
 
-        private LineClient(Socket socket) throws Exception {
+        private LineClient(Socket socket, String user, String password) throws Exception {
             this.socket = socket;
+            this.user = user;
+            this.password = password;
             this.writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
             this.reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
         }
 
-        static LineClient connect(List<InetSocketAddress> nodes) throws Exception {
+        static LineClient connect(List<InetSocketAddress> nodes, String user, String password) throws Exception {
             Exception last = null;
             // 从随机位置开始，多个工作连接分摊到不同的计算节点。
             int start = java.util.concurrent.ThreadLocalRandom.current().nextInt(nodes.size());
             for (int i = 0; i < nodes.size(); i++) {
                 InetSocketAddress node = nodes.get((start + i) % nodes.size());
+                var socket = new Socket();
+                LineClient client;
                 try {
-                    Socket socket = new Socket();
                     socket.connect(node, 3000);
                     socket.setTcpNoDelay(true);
                     socket.setKeepAlive(true);
-                    return new LineClient(socket);
-                } catch (Exception ex) { last = ex; }
+                    client = new LineClient(socket, user, password);
+                } catch (Exception ex) {
+                    try { socket.close(); }
+                    catch (java.io.IOException closeFailure) { ex.addSuppressed(closeFailure); }
+                    last = ex;
+                    continue;
+                }
+                try {
+                    client.login();
+                    return client;
+                } catch (Exception ex) {
+                    closeQuietly(client);
+                    throw ex;
+                }
             }
             throw new IllegalStateException("无法连接计算节点", last);
         }
 
-        void login(String user, String password) throws Exception {
-            JsonNode response = call(JSON.createObjectNode().put("op", "login").put("user", user).put("password", password), 30_000);
+        private void login() throws Exception {
+            ObjectNode request = JSON.createObjectNode().put("op", "login").put("user", user).put("password", password)
+                    .put("requestId", UUID.randomUUID().toString()).put("timeoutMs", 30_000);
+            JsonNode response = requireSuccess(exchange(request, 30_000));
             token = response.path("token").asText(response.path("session").asText());
             if (token.isBlank()) throw new IllegalStateException("登录没有返回令牌");
         }
 
         boolean open() { return !poisoned && !socket.isClosed(); }
 
-        /** 等待时间比服务端超时多 30 秒；还没有响应就放弃这条连接，由调用方重连。 */
+        /** 令牌失效时重登一次，沿用同一个请求 ID 和导入会话。 */
         synchronized JsonNode call(ObjectNode request, int timeoutMs) throws Exception {
+            ObjectNode outgoing = JSON.createObjectNode().setAll(request);
+            outgoing.put("token", token).put("requestId", UUID.randomUUID().toString()).put("timeoutMs", timeoutMs);
+            JsonNode response = exchange(outgoing, timeoutMs);
+            if ("UNAUTHENTICATED".equals(response.path("code").asText())) {
+                login();
+                response = exchange(outgoing.put("token", token), timeoutMs);
+            }
+            return requireSuccess(response);
+        }
+
+        /** 等待时间比服务端超时多 30 秒；还没有响应就放弃这条连接，由调用方重连。 */
+        private JsonNode exchange(ObjectNode request, int timeoutMs) throws Exception {
             if (!open()) throw new IllegalStateException("计算节点连接已断开");
-            if (!token.isBlank()) request.put("token", token);
-            request.put("requestId", UUID.randomUUID().toString());
-            request.put("timeoutMs", timeoutMs);
             String line;
             try {
                 socket.setSoTimeout(timeoutMs + 30_000);
@@ -749,7 +774,10 @@ public final class CengyanClient {
                 poisoned = true;
                 throw new IllegalStateException("计算节点关闭了连接");
             }
-            JsonNode response = JSON.readTree(line);
+            return JSON.readTree(line);
+        }
+
+        private static JsonNode requireSuccess(JsonNode response) {
             if (!"OK".equals(response.path("code").asText())) {
                 throw new IllegalStateException(response.path("code").asText() + " " + response.path("message").asText());
             }

@@ -162,6 +162,7 @@ export function App() {
   const [createGraphOpen, setCreateGraphOpen] = useState(false);
   const [graphTab, setGraphTab] = useState<GraphTab>('nodes');
   const [currentGraph, setCurrentGraph] = useState(storage.loadGraph());
+  const [indexBuilding, setIndexBuilding] = useState(false);
   const [spaces, setSpaces] = useState<GraphSpace[]>([]);
   const [loadingSpaces, setLoadingSpaces] = useState(false);
   const [bootError, setBootError] = useState('');
@@ -473,12 +474,12 @@ export function App() {
                 graphView === 'spaces' ? (
                    <SpaceOverview api={api} spaces={spaces} currentGraph={currentGraph} canWrite={admin} onRefresh={refreshSpaces} onOpen={(name) => void selectGraph(name, true)} openCreate={createGraphOpen} onCreateChange={setCreateGraphOpen} onCopied={() => notificationApi.success({ message: '已复制', placement: 'topRight' })} />
                 ) : (
-                   <GraphWorkspace api={api} graph={currentGraph} aliases={spaces.find((space) => space.name === currentGraph)?.aliases || []} idType={spaces.find((space) => space.name === currentGraph)?.idType} idLength={spaces.find((space) => space.name === currentGraph)?.idLength} tab={graphTab} setTab={setGraphTab} canWrite={admin} onChanged={refreshSpaces} onCopied={() => notificationApi.success({ message: '已复制', placement: 'topRight' })} />
+                   <GraphWorkspace api={api} graph={currentGraph} aliases={spaces.find((space) => space.name === currentGraph)?.aliases || []} idType={spaces.find((space) => space.name === currentGraph)?.idType} idLength={spaces.find((space) => space.name === currentGraph)?.idLength} tab={graphTab} setTab={setGraphTab} canWrite={admin} onChanged={refreshSpaces} onIndexBuilding={setIndexBuilding} onCopied={() => notificationApi.success({ message: '已复制', placement: 'topRight' })} />
                 )
               )}
               {gqlMounted && (
                 <div hidden={shownNav !== 'gql'}>
-                    <GqlPage api={api} graph={currentGraph} canWrite={writable} active={shownNav === 'gql'} graphMaxNodes={graphMaxNodes} tableMaxNodes={tableMaxNodes} onGraphChanged={switchGraphFromEditor} onInflight={setInflightQuery} />
+                    <GqlPage api={api} graph={currentGraph} canWrite={writable} blocked={indexBuilding} active={shownNav === 'gql'} graphMaxNodes={graphMaxNodes} tableMaxNodes={tableMaxNodes} onGraphChanged={switchGraphFromEditor} onInflight={setInflightQuery} />
                 </div>
               )}
               {shownNav === 'running' && <RunningQueries api={api} inflight={inflightQuery} />}
@@ -709,11 +710,11 @@ function SpaceOverview({ api, spaces, currentGraph, canWrite, onRefresh, onOpen,
   </div>;
 }
 
-function GraphWorkspace({ api, graph, aliases, idType, idLength, tab, setTab, canWrite, onChanged, onCopied }: { api: CengyanApi; graph: string; aliases: string[]; idType?: string; idLength?: number; tab: GraphTab; setTab: (tab: GraphTab) => void; canWrite: boolean; onChanged: () => Promise<void>; onCopied: () => void }) {
+function GraphWorkspace({ api, graph, aliases, idType, idLength, tab, setTab, canWrite, onChanged, onIndexBuilding, onCopied }: { api: CengyanApi; graph: string; aliases: string[]; idType?: string; idLength?: number; tab: GraphTab; setTab: (tab: GraphTab) => void; canWrite: boolean; onChanged: () => Promise<void>; onIndexBuilding: (building: boolean) => void; onCopied: () => void }) {
   const items: TabsProps['items'] = [
     { key: 'nodes', label: <span className="tab-label"><Boxes size={16} />点类型</span>, children: <TypesPanel api={api} graph={graph} node canWrite={canWrite} onCopied={onCopied} idType={idType} idLength={idLength} /> },
     { key: 'rels', label: <span className="tab-label"><GitBranch size={16} />边类型</span>, children: <TypesPanel api={api} graph={graph} node={false} canWrite={canWrite} onCopied={onCopied} idType={idType} idLength={idLength} /> },
-    { key: 'indexes', label: <span className="tab-label"><Search size={16} />索引</span>, children: <IndexesPanel api={api} graph={graph} canWrite={canWrite} /> },
+    { key: 'indexes', label: <span className="tab-label"><Search size={16} />索引</span>, children: <IndexesPanel key={graph} api={api} canWrite={canWrite} onBuildingChange={onIndexBuilding} /> },
     { key: 'stats', label: <span className="tab-label"><Gauge size={16} />统计信息</span>, children: <StatsPanel api={api} graph={graph} /> },
     { key: 'aliases', label: <span className="tab-label"><Copy size={16} />别名管理</span>, children: <AliasPanel api={api} graph={graph} aliases={aliases} canWrite={canWrite} onChanged={onChanged} /> },
     { key: 'replicas', label: <span className="tab-label"><Server size={16} />副本管理</span>, children: <ReplicaPanel api={api} graph={graph} canWrite={canWrite} active={tab === 'replicas'} /> },
@@ -826,33 +827,118 @@ function TypesPanel({ api, graph, node, canWrite, onCopied, idType, idLength }: 
   </div>;
 }
 
-function IndexesPanel({ api, graph, canWrite }: { api: CengyanApi; graph: string; canWrite: boolean }) {
+function IndexesPanel({ api, canWrite, onBuildingChange }: { api: CengyanApi; canWrite: boolean; onBuildingChange: (building: boolean) => void }) {
   const [rows, setRows] = useState<IndexRow[]>([]);
   const [nodeTypes, setNodeTypes] = useState<string[]>([]);
   const [relTypes, setRelTypes] = useState<string[]>([]);
   const [properties, setProperties] = useState<TypeProperty[]>([]);
   const [loading, setLoading] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [rebuilding, setRebuilding] = useState('');
   const [error, setError] = useState('');
+  const [createError, setCreateError] = useState('');
   const [form] = Form.useForm();
   const target = Form.useWatch('target', form) || 'NODE';
   const type = Form.useWatch('type', form);
+  const building = rows.some((row) => row.building);
+  const loadSequence = useRef(0);
+  useEffect(() => { onBuildingChange(building || !!rebuilding); }, [building, rebuilding, onBuildingChange]);
 
-  const load = useCallback(async () => {
-    setLoading(true); setError('');
-    try { const [indexes, nodes, rels] = await Promise.all([api.query('SHOW INDEXES'), api.query('SHOW NODE TYPES'), api.query('SHOW REL TYPES')]); setRows(rowsAsObjects<IndexRow>(indexes)); setNodeTypes(rowsAsObjects<TypeRow>(nodes).map((row) => row.name)); setRelTypes(rowsAsObjects<TypeRow>(rels).map((row) => row.name)); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : '加载索引失败'); }
-    finally { setLoading(false); }
+  const load = useCallback(async (quiet = false) => {
+    const sequence = ++loadSequence.current;
+    if (!quiet) setLoading(true);
+    try {
+      const indexes = rowsAsObjects<IndexRow>(await api.query('SHOW INDEXES'));
+      if (sequence === loadSequence.current) {
+        setRows(indexes);
+        setError('');
+      }
+      return indexes;
+    } catch (reason) {
+      if (sequence === loadSequence.current) setError(reason instanceof Error ? reason.message : '加载索引失败');
+    } finally {
+      if (sequence === loadSequence.current) setLoading(false);
+    }
   }, [api]);
-  useEffect(() => { void load(); }, [load, graph]);
+  const loadTypes = useCallback(async () => {
+    try {
+      const [nodes, rels] = await Promise.all([api.query('SHOW NODE TYPES'), api.query('SHOW REL TYPES')]);
+      setNodeTypes(rowsAsObjects<TypeRow>(nodes).map((row) => row.name));
+      setRelTypes(rowsAsObjects<TypeRow>(rels).map((row) => row.name));
+    } catch (reason) {
+      setCreateError(reason instanceof Error ? reason.message : '加载索引类型失败');
+    }
+  }, [api]);
+  useEffect(() => {
+    void load();
+    return () => { loadSequence.current++; };
+  }, [load]);
+  useEffect(() => {
+    if (!building && !creating && !rebuilding) return;
+    let stopped = false;
+    let timer: number;
+    const poll = async () => {
+      await load(true);
+      if (!stopped) timer = window.setTimeout(poll, 2000);
+    };
+    timer = window.setTimeout(poll, 2000);
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [building, creating, rebuilding, load]);
   useEffect(() => { form.setFieldValue('type', (target === 'NODE' ? nodeTypes : relTypes)[0]); }, [target, nodeTypes, relTypes, form]);
-  useEffect(() => { if (!type) { setProperties([]); return; } void (async () => { try { const response = await api.query(`DESCRIBE ${target === 'NODE' ? 'NODE' : 'REL'} TYPE ${escapeIdent(type)}`); setProperties(rowsAsObjects<TypeProperty>(response)); } catch (reason) { setError(reason instanceof Error ? reason.message : '加载索引属性失败'); } })(); }, [api, target, type]);
-  const create = async (values: { name: string; target: 'NODE' | 'REL'; type: string; properties: string[]; unique?: boolean }) => { if (!values.properties?.length) { setError('至少选择一个属性'); return; } try { const unique = values.unique ? 'UNIQUE ' : ''; await api.query(`CREATE ${unique}INDEX ${escapeIdent(values.name.trim())} ON ${values.target} TYPE ${escapeIdent(values.type)} (${values.properties.map(escapeIdent).join(', ')})`); setCreateOpen(false); form.resetFields(); await load(); } catch (reason) { setError(reason instanceof Error ? reason.message : '创建索引失败'); } };
-  const rebuild = async (name: string) => { try { await api.admin('rebuildIndex', name, 120000); message.success(`索引 ${name} 已重建`); await load(); } catch (reason) { setError(reason instanceof Error ? reason.message : '重建索引失败'); } };
+  useEffect(() => {
+    setProperties([]);
+    if (!createOpen || !type) return;
+    let stopped = false;
+    void api.query(`DESCRIBE ${target === 'NODE' ? 'NODE' : 'REL'} TYPE ${escapeIdent(type)}`).then((response) => {
+      if (!stopped) setProperties(rowsAsObjects<TypeProperty>(response));
+    }).catch((reason) => {
+      if (!stopped) setCreateError(reason instanceof Error ? reason.message : '加载索引属性失败');
+    });
+    return () => { stopped = true; };
+  }, [api, createOpen, target, type]);
+  const openCreate = () => {
+    setCreateError('');
+    setCreateOpen(true);
+    void loadTypes();
+  };
+  const create = async (values: { name: string; target: 'NODE' | 'REL'; type: string; properties: string[]; unique?: boolean }) => {
+    if (creating) return;
+    const name = values.name.trim();
+    setCreating(true);
+    setCreateError('');
+    try {
+      const unique = values.unique ? 'UNIQUE ' : '';
+      await api.query(`CREATE ${unique}INDEX ${escapeIdent(name)} ON ${values.target} TYPE ${escapeIdent(values.type)} (${values.properties.map(escapeIdent).join(', ')})`, 30000);
+      setCreateOpen(false);
+      form.resetFields();
+      await load();
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : '创建索引失败';
+      const uncertain = /^(UNAVAILABLE|QUERY_TIMEOUT)\b/.test(message) || message.includes('提交状态无法确认');
+      const indexes = await load();
+      if (uncertain && indexes?.some((row) => row.name === name)) {
+        setCreateOpen(false);
+        form.resetFields();
+      } else {
+        setCreateError(message);
+      }
+    } finally {
+      setCreating(false);
+    }
+  };
+  const rebuild = async (name: string) => {
+    if (rebuilding || building) return;
+    setRebuilding(name);
+    setError('');
+    try { await api.admin('rebuildIndex', name, 120000); message.success(`索引 ${name} 已重建`); await load(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : '重建索引失败'); }
+    finally { setRebuilding(''); }
+  };
   const drop = (name: string) => Modal.confirm({ title: `删除索引 ${name}？`, content: '删除后查询将不再使用它。', okText: '删除', okButtonProps: { danger: true }, cancelText: '取消', onOk: async () => { await api.query(`DROP INDEX ${escapeIdent(name)}`); await load(); } });
-  const columns: TableProps<IndexRow>['columns'] = [{ title: '名称', dataIndex: 'name', width: 160, ellipsis: true, render: (value: string) => <span className="code-pill">{value}</span> }, { title: '目标', dataIndex: 'target', width: 90, render: (value: string) => <Tag>{value}</Tag> }, { title: '类型', dataIndex: 'type', width: 140, ellipsis: true }, { title: '属性', dataIndex: 'properties', width: 220, ellipsis: true, render: (value: string) => <span className="cell-ellipsis" title={value}>{value}</span> }, { title: '约束', dataIndex: 'unique', width: 100, render: (value: boolean) => value ? <Tag color="purple">UNIQUE</Tag> : <Text type="secondary">普通</Text> }, { title: '状态', dataIndex: 'ready', width: 100, render: (value: boolean) => value ? <Tag color="green">READY</Tag> : <Tag color="orange">待重建</Tag> }, { title: '操作', key: 'actions', width: 120, fixed: 'right', render: (_, row) => canWrite && <span className="table-actions"><Button type="link" size="small" onClick={() => void rebuild(row.name)}>重建</Button><Button type="link" danger size="small" onClick={() => drop(row.name)}>删除</Button></span> }];
-  return <div className="panel-stack"><div className="panel-toolbar"><div><Title level={4}>索引</Title><Text type="secondary">为点类型或边类型建立等值与范围查询入口。</Text></div><Space>{canWrite && <Button type="primary" icon={<Plus size={15} />} onClick={() => setCreateOpen(true)}>新建索引</Button>}<Button type="text" icon={<RefreshCw size={15} />} onClick={() => void load()} loading={loading}>刷新</Button></Space></div>{error && <Alert type="error" showIcon message={error} closable onClose={() => setError('')} />}{rows.length ? <Table rowKey="name" loading={loading} columns={columns} dataSource={rows} scroll={{ x: 930 }} pagination={{ pageSize: 8, hideOnSinglePage: true }} /> : <Empty description="还没有索引" />}
-    <Modal title="新建索引" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={() => form.submit()} okText="创建" cancelText="取消"><Form form={form} layout="vertical" initialValues={{ target: 'NODE', unique: false }} onFinish={(values) => void create(values)}><Form.Item name="name" label="索引名称" rules={[{ required: true, message: '请输入索引名称' }]}><Input placeholder="例如 by_name" /></Form.Item><Row gutter={12}><Col span={10}><Form.Item name="target" label="目标"><Select options={[{ value: 'NODE', label: '点类型' }, { value: 'REL', label: '边类型' }]} /></Form.Item></Col><Col span={14}><Form.Item name="type" label="类型" rules={[{ required: true, message: '请选择类型' }]}><Select options={(target === 'NODE' ? nodeTypes : relTypes).map((name) => ({ value: name, label: name }))} /></Form.Item></Col></Row><Form.Item name="properties" label="索引属性" rules={[{ required: true, message: '至少选择一个属性' }]}><Select mode="multiple" options={properties.map((property) => ({ value: property.property, label: `${property.property} · ${property.type}` }))} placeholder="选择属性" /></Form.Item><Form.Item name="unique" valuePropName="checked"><label className="checkbox-field"><input type="checkbox" />唯一索引</label></Form.Item><Alert type="info" showIcon message="创建完成后需要点击“重建”，索引才会进入 READY 状态。" /></Form></Modal>
+  const columns: TableProps<IndexRow>['columns'] = [{ title: '名称', dataIndex: 'name', width: 160, ellipsis: true, render: (value: string) => <span className="code-pill">{value}</span> }, { title: '目标', dataIndex: 'target', width: 90, render: (value: string) => <Tag>{value}</Tag> }, { title: '类型', dataIndex: 'type', width: 140, ellipsis: true }, { title: '属性', dataIndex: 'properties', width: 220, ellipsis: true, render: (value: string) => <span className="cell-ellipsis" title={value}>{value}</span> }, { title: '约束', dataIndex: 'unique', width: 100, render: (value: boolean) => value ? <Tag color="purple">UNIQUE</Tag> : <Text type="secondary">普通</Text> }, { title: '状态', dataIndex: 'ready', width: 100, render: (value: boolean, row) => row.building ? <Tag color="processing">构建中</Tag> : value ? <Tag color="green">READY</Tag> : <Tag color="orange">待重建</Tag> }, { title: '操作', key: 'actions', width: 120, fixed: 'right', render: (_, row) => canWrite && <span className="table-actions"><Button type="link" size="small" disabled={building || creating || !!rebuilding || row.ready} loading={rebuilding === row.name} onClick={() => void rebuild(row.name)}>重建</Button><Button type="link" danger size="small" disabled={building || creating || !!rebuilding} onClick={() => drop(row.name)}>删除</Button></span> }];
+  return <div className="panel-stack"><div className="panel-toolbar"><div><Title level={4}>索引</Title><Text type="secondary">创建后需点击“重建”，索引才会进入 READY 状态。重建期间禁止提交新的请求。</Text></div><Space>{canWrite && <Button type="primary" icon={<Plus size={15} />} disabled={building || creating || !!rebuilding} onClick={openCreate}>新建索引</Button>}<Button type="text" icon={<RefreshCw size={15} />} onClick={() => void load()} loading={loading}>刷新</Button></Space></div>{error && <Alert type="error" showIcon message={error} closable onClose={() => setError('')} />}{rows.length ? <Table rowKey="name" loading={loading} columns={columns} dataSource={rows} scroll={{ x: 930 }} pagination={{ pageSize: 8, hideOnSinglePage: true }} /> : <Empty description={loading ? "正在加载索引" : error ? "暂时无法读取索引" : creating ? "正在提交索引" : "还没有索引"} />}
+    <Modal title="新建索引" open={createOpen} confirmLoading={creating} onCancel={() => setCreateOpen(false)} onOk={() => form.submit()} okText="创建" cancelText="取消"><Form form={form} layout="vertical" disabled={creating} initialValues={{ target: 'NODE', unique: false }} onFinish={(values) => void create(values)}>{createError && <Alert type="error" showIcon message={createError} />}<Form.Item name="name" label="索引名称" rules={[{ required: true, message: '请输入索引名称' }]}><Input placeholder="例如 by_name" /></Form.Item><Row gutter={12}><Col span={10}><Form.Item name="target" label="目标"><Select options={[{ value: 'NODE', label: '点类型' }, { value: 'REL', label: '边类型' }]} /></Form.Item></Col><Col span={14}><Form.Item name="type" label="类型" rules={[{ required: true, message: '请选择类型' }]}><Select options={(target === 'NODE' ? nodeTypes : relTypes).map((name) => ({ value: name, label: name }))} /></Form.Item></Col></Row><Form.Item name="properties" label="索引属性" rules={[{ required: true, message: '至少选择一个属性' }]}><Select mode="multiple" options={properties.map((property) => ({ value: property.property, label: `${property.property} · ${property.type}` }))} placeholder="选择属性" /></Form.Item><Form.Item name="unique" valuePropName="checked"><label className="checkbox-field"><input type="checkbox" />唯一索引</label></Form.Item><Alert type="info" showIcon message="创建后请在索引列表中点击“重建”。" /></Form></Modal>
   </div>;
 }
 
@@ -1124,7 +1210,7 @@ function RunningQueries({ api, inflight }: { api: CengyanApi; inflight: string }
 
 type ScriptResult = { statement: string; response: QueryResponse; elapsedMs: number };
 
-function GqlPage({ api, graph, canWrite, active, graphMaxNodes, tableMaxNodes, onGraphChanged, onInflight }: { api: CengyanApi; graph: string; canWrite: boolean; active: boolean; graphMaxNodes: number; tableMaxNodes: number; onGraphChanged: (name: string) => void; onInflight: (query: string) => void }) {
+function GqlPage({ api, graph, canWrite, blocked, active, graphMaxNodes, tableMaxNodes, onGraphChanged, onInflight }: { api: CengyanApi; graph: string; canWrite: boolean; blocked: boolean; active: boolean; graphMaxNodes: number; tableMaxNodes: number; onGraphChanged: (name: string) => void; onInflight: (query: string) => void }) {
   const { notification: notificationApi } = AntApp.useApp();
   const [query, setQuery] = useState(() => {
     const saved = localStorage.getItem('cengyan.studio.last-query') || DEFAULT_QUERY;
@@ -1149,6 +1235,7 @@ function GqlPage({ api, graph, canWrite, active, graphMaxNodes, tableMaxNodes, o
     });
   };
   const runQuery = async () => {
+    if (blocked) return;
     if (exportingRef.current || exporting) return;
     const text = editorRef.current?.getValue() ?? query;
     if (!graph) { reportQueryError('请先在右上角选择图空间'); return; }
@@ -1218,7 +1305,7 @@ function GqlPage({ api, graph, canWrite, active, graphMaxNodes, tableMaxNodes, o
   const editorMount: OnMount = (editor) => { editorRef.current = editor; editor.addCommand(2048 | 3, () => { runQueryRef.current(); }); };
   useEffect(() => { let live = true; void import('./monaco').then(() => { if (live) setEditorReady(true); }); return () => { live = false; }; }, []);
   useEffect(() => { if (active) editorRef.current?.layout(); }, [active]);
-  return <div className="query-page"><Row gutter={[18, 18]}><Col span={24}><Card className="editor-card" bordered={false}><div className="editor-toolbar"><div className="editor-file"><Tag color="geekblue">GQL</Tag></div><Button type="text" size="small" icon={<Trash2 size={14} />} onClick={() => { setQuery(''); editorRef.current?.setValue(''); }}>清空</Button></div>{editorReady ? <Editor height="350px" language="gql" theme="vs" value={query} onChange={(value) => setQuery(value || '')} onMount={editorMount} options={{ minimap: { enabled: false }, fontSize: 13, lineNumbers: 'on', lineNumbersMinChars: 3, lineDecorationsWidth: 8, padding: { top: 14, bottom: 14 }, scrollBeyondLastLine: false, wordWrap: 'on', roundedSelection: false, automaticLayout: true, tabSize: 2 }} /> : <div className="editor-pending">正在打开编辑器…</div>}<div className="editor-footer"><Text type="secondary">{progress || '多条语句用分号分隔，服务端顺序执行并返回最后一条 · Ctrl + Enter'}</Text><Space size={8}>{canWrite && <Tag color="green">读写权限</Tag>}<Button type="primary" icon={<Code2 size={15} />} onClick={() => void runQuery()} loading={running} disabled={!graph || exporting}>执行查询 <Text className="shortcut">Ctrl ↵</Text></Button></Space></div></Card>{(result || running || queryError) && <ScriptResults api={api} results={result || []} graphMaxNodes={graphMaxNodes} tableMaxNodes={tableMaxNodes} loading={running} error={queryError} exporting={exporting} onExport={() => void exportCsv()} />}</Col></Row></div>;
+  return <div className="query-page"><Row gutter={[18, 18]}><Col span={24}><Card className="editor-card" bordered={false}><div className="editor-toolbar"><div className="editor-file"><Tag color="geekblue">GQL</Tag></div><Button type="text" size="small" icon={<Trash2 size={14} />} onClick={() => { setQuery(''); editorRef.current?.setValue(''); }}>清空</Button></div>{editorReady ? <Editor height="350px" language="gql" theme="vs" value={query} onChange={(value) => setQuery(value || '')} onMount={editorMount} options={{ minimap: { enabled: false }, fontSize: 13, lineNumbers: 'on', lineNumbersMinChars: 3, lineDecorationsWidth: 8, padding: { top: 14, bottom: 14 }, scrollBeyondLastLine: false, wordWrap: 'on', roundedSelection: false, automaticLayout: true, tabSize: 2 }} /> : <div className="editor-pending">正在打开编辑器…</div>}{blocked && <Alert type="warning" showIcon message="索引重建中，暂时不能提交 GQL。" />}<div className="editor-footer"><Text type="secondary">{progress || '多条语句用分号分隔，服务端顺序执行并返回最后一条 · Ctrl + Enter'}</Text><Space size={8}>{canWrite && <Tag color="green">读写权限</Tag>}<Button type="primary" icon={<Code2 size={15} />} onClick={() => void runQuery()} loading={running} disabled={!graph || exporting || blocked}>执行查询 <Text className="shortcut">Ctrl ↵</Text></Button></Space></div></Card>{(result || running || queryError) && <ScriptResults api={api} results={result || []} graphMaxNodes={graphMaxNodes} tableMaxNodes={tableMaxNodes} loading={running} error={queryError} exporting={exporting} onExport={() => void exportCsv()} />}</Col></Row></div>;
 }
 
 function ScriptResults({ api, results, loading, error, graphMaxNodes, tableMaxNodes, exporting, onExport }: { api: CengyanApi; results: ScriptResult[]; loading: boolean; error?: string; graphMaxNodes: number; tableMaxNodes: number; exporting: boolean; onExport: () => void }) {

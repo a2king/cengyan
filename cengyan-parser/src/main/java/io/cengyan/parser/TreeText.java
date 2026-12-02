@@ -224,6 +224,7 @@ final class TreeText {
             case Expr.Param param -> "$" + param.name();
             case Expr.Variable variable -> variable.name();
             case Expr.Prop prop -> prop.variable() + "." + prop.field();
+            case Expr.Field field -> expr(field.value()) + "." + field.name();
             case Expr.Call call -> call.name() + args(call.args());
             case Expr.Reduce reduce -> "(reduce " + reduce.accumulator() + " " + expr(reduce.initial())
                     + " " + reduce.item() + " " + expr(reduce.collection()) + " " + expr(reduce.body()) + ")";

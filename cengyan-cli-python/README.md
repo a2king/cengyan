@@ -10,6 +10,16 @@ pip install ./cengyan-cli-python
 
 发布包内解压后位于 `sdk/python/`，或直接加 `PYTHONPATH=<包>/sdk/python/src`。
 
+单独发布 SDK 时，用 Python 3.11 或更新版本运行 `python cengyan-cli-python/build-release.py`，生成 `cengyan-cli-python/dist/pycengyan-1.0.1.zip`。
+将 ZIP 放到调用方项目的 `lib/` 下，在该项目的 `[project].dependencies` 中加入 `pycengyan==1.0.1`，并配置本地来源：
+
+```toml
+[tool.uv.sources]
+pycengyan = { path = "./lib/pycengyan-1.0.1.zip" }
+```
+
+在调用方项目目录运行 `uv sync`。
+
 ## 基本用法
 
 ```python

@@ -209,7 +209,7 @@ public final class DistributedGraph {
     }
     public List<Entity> lookup(GraphDefinition graph, boolean node, String type, Map<String, Value> equals,
                                TransactionEngine.QueryScope scope) {
-        IndexDefinition selected = graph.getIndexesList().stream().filter(index -> index.getNode() == node
+        IndexDefinition selected = graph.getIndexesList().stream().filter(index -> !index.getPending() && index.getNode() == node
                         && index.getTypeName().equals(type) && equals.keySet().containsAll(index.getPropertiesList()))
                 .max(Comparator.comparingInt(IndexDefinition::getPropertiesCount)).orElse(null);
         if (selected == null) return scan(graph, node, type, scope);
@@ -473,7 +473,7 @@ public final class DistributedGraph {
             entity = entity.toBuilder().setIncarnation(previous.getIncarnation()).build();
         }
         for (IndexDefinition index : graph.getIndexesList()) {
-            if (index.getNode() != entity.getNode() || !index.getTypeName().equals(entity.getType())) continue;
+            if (index.getPending() || index.getNode() != entity.getNode() || !index.getTypeName().equals(entity.getType())) continue;
             ByteString oldKey = previous == null ? null : EntityCodec.indexEntry(index, previous, graph);
             ByteString newKey = EntityCodec.indexEntry(index, entity, graph);
             if (oldKey != null && !oldKey.equals(newKey)) {
@@ -516,7 +516,8 @@ public final class DistributedGraph {
         if (encoded != null) {
             try { task = IndexBuildTask.parseFrom(encoded); }
             catch (Exception ex) { throw new ClusterException("CORRUPT_DATA", "索引构建任务损坏", ex); }
-            if (!task.getIndex().equals(definition) || !task.getBefore().getName().equals(catalog.graph(graphName).getName())) throw new ClusterException("REQUEST_CONFLICT", "索引请求内容改变");
+            if (!task.getIndex().equals(definition.toBuilder().setPending(true).build()) || !task.getBefore().getName().equals(catalog.graph(graphName).getName())) throw new ClusterException("REQUEST_CONFLICT", "索引请求内容改变");
+            if (task.getStage().equals("PENDING")) return catalog.graph(graphName);
             if (task.getStage().equals("FINISHED")) return catalog.graph(graphName);
             if (task.getStage().equals("FAILED")) throw new ClusterException("UNSUPPORTED", task.getError());
             return buildIndex(task);
@@ -531,13 +532,45 @@ public final class DistributedGraph {
         for (String property : index.getPropertiesList()) if (type.getPropertiesList().stream().noneMatch(field -> field.getName().equals(property))) {
             throw new ClusterException("TYPE_MISMATCH", "索引属性不存在：" + property);
         }
-        GraphDefinition barrier = graph.toBuilder().setState("INDEX_BUILDING").build();
-        task = IndexBuildTask.newBuilder().setRequestId(requestId).setBefore(graph).setIndex(definition).setStage("BUILDING")
+        IndexDefinition pending = definition.toBuilder().setPending(true).build();
+        GraphDefinition next = graph.toBuilder().addIndexes(pending).setSchemaVersion(graph.getSchemaVersion() + 1).build();
+        task = IndexBuildTask.newBuilder().setRequestId(requestId).setBefore(graph).setIndex(pending).setStage("PENDING")
                 .setColumnFamily(true).build();
         storage.write(0, 0, StorageGateway.batch("index.task/" + requestId).addConditions(StorageGateway.condition(taskKey, null))
                 .addConditions(StorageGateway.condition(DistributedCatalog.graphKey(graph.getName()), graph.toByteString()))
                 .addMutations(TransactionEngine.put(taskKey, task.toByteString()))
-                .addMutations(TransactionEngine.put(DistributedCatalog.graphKey(graph.getName()), barrier.toByteString())).build());
+                .addMutations(TransactionEngine.put(DistributedCatalog.versionKey(graph.getId(), graph.getSchemaVersion()), graph.toByteString()))
+                .addMutations(TransactionEngine.put(DistributedCatalog.versionKey(next.getId(), next.getSchemaVersion()), next.toByteString()))
+                .addMutations(TransactionEngine.put(DistributedCatalog.graphKey(graph.getName()), next.toByteString())).build());
+        return next;
+    }
+
+    public GraphDefinition rebuildIndex(String requestId, String graphName, String indexName) {
+        GraphDefinition graph = catalog.graph(graphName);
+        ByteString taskKey = TransactionEngine.text("tasks/index/" + requestId);
+        ByteString saved = storage.get(0, 0, taskKey);
+        IndexBuildTask existing = saved == null ? null : parseIndexTask(saved);
+        if (existing != null && existing.getStage().equals("FINISHED")) return graph;
+        IndexDefinition pending = graph.getIndexesList().stream().filter(index -> index.getName().equals(indexName))
+                .findFirst().orElseThrow(() -> new ClusterException("TYPE_NOT_FOUND", "索引不存在：" + indexName));
+        if (!pending.getPending()) throw new ClusterException("REQUEST_CONFLICT", "索引已经是 READY 状态：" + indexName);
+        if (saved != null) {
+            if (!existing.getIndex().equals(pending) || !existing.getBefore().getName().equals(graphName)) {
+                throw new ClusterException("REQUEST_CONFLICT", "相同 requestId 对应不同索引重建请求");
+            }
+            if (existing.getStage().equals("FINISHED")) return catalog.graph(graphName);
+            if (existing.getStage().equals("FAILED")) throw new ClusterException("UNSUPPORTED", existing.getError());
+            if (existing.getStage().equals("BUILDING")) return buildIndex(existing);
+        }
+        DistributedCatalog.requireWritable(graph);
+        IndexBuildTask task = IndexBuildTask.newBuilder().setRequestId(requestId).setBefore(graph).setIndex(pending)
+                .setStage("BUILDING").setColumnFamily(true).build();
+        GraphDefinition barrier = graph.toBuilder().setState("INDEX_BUILDING").build();
+        storage.write(0, 0, StorageGateway.batch("index.rebuild/" + requestId)
+                .addConditions(StorageGateway.condition(taskKey, null))
+                .addConditions(StorageGateway.condition(DistributedCatalog.graphKey(graphName), graph.toByteString()))
+                .addMutations(TransactionEngine.put(taskKey, task.toByteString()))
+                .addMutations(TransactionEngine.put(DistributedCatalog.graphKey(graphName), barrier.toByteString())).build());
         return buildIndex(task);
     }
     private GraphDefinition buildIndex(IndexBuildTask task) {
@@ -551,7 +584,10 @@ public final class DistributedGraph {
                         .addMutations(TransactionEngine.put(TransactionEngine.text("__schema/writeGate"), TransactionEngine.text("MIGRATING"))).build());
         try {
             settleTransactions(graph);
-            GraphDefinition next = graph.toBuilder().addIndexes(index).setSchemaVersion(graph.getSchemaVersion() + 1).setWriteEpoch(graph.getWriteEpoch() + 1).build();
+            List<IndexDefinition> indexes = graph.getIndexesList().stream()
+                    .map(item -> item.getName().equals(index.getName()) ? index.toBuilder().setPending(false).build() : item).toList();
+            GraphDefinition next = graph.toBuilder().clearIndexes().addAllIndexes(indexes)
+                    .setSchemaVersion(graph.getSchemaVersion() + 1).setWriteEpoch(graph.getWriteEpoch() + 1).build();
             List<Entity> existingEntities = new ArrayList<>(128);
             int[] offset = {0};
             TransactionEngine.QueryScope scope = readScope(graph.getId());
@@ -681,6 +717,31 @@ public final class DistributedGraph {
         catch (Exception ex) { throw new ClusterException("CORRUPT_DATA", "索引任务损坏", ex); }
     }
 
+    /** 构建完成前索引只存在于任务中，不能放进查询计划使用的 GraphDefinition。 */
+    public Optional<IndexDefinition> buildingIndex(GraphDefinition graph) {
+        if (!graph.getState().equals("INDEX_BUILDING")) return Optional.empty();
+        ByteString after = ByteString.EMPTY;
+        String cursor = "";
+        try {
+            do {
+                ScanPage page = storage.scan(0, 0, TransactionEngine.text("tasks/index/"), after, 100, cursor);
+                cursor = page.getCursorId();
+                for (var entry : page.getEntriesList()) {
+                    IndexBuildTask task = parseIndexTask(entry.getValue());
+                    GraphDefinition before = task.getBefore();
+                    if (task.getStage().equals("BUILDING") && before.getId() == graph.getId()
+                            && before.getSchemaVersion() == graph.getSchemaVersion()
+                            && before.getWriteEpoch() == graph.getWriteEpoch()) return Optional.of(task.getIndex());
+                }
+                if (!page.getMore()) break;
+                after = page.getLastKey();
+            } while (true);
+            return Optional.empty();
+        } finally {
+            if (!cursor.isEmpty()) storage.closeCursor(0, 0, cursor);
+        }
+    }
+
     /**
      * 每个任务单独处理：一个分片暂时不可达只让这个任务下一轮重试，不挡住其他任务，
      * 也不让调用方跳过随后的副本修复。控制面任期变化时整轮停止。
@@ -804,7 +865,7 @@ public final class DistributedGraph {
         add(graph, EntityCodec.part(false, edgeId, graph), EntityCodec.key(edge, graph), ByteString.EMPTY, true, changes);
         add(graph, EntityCodec.part(true, edge.getSource(), graph), EntityCodec.adjacency(true, type, edge.getSource(), edgeId, graph), ByteString.EMPTY, true, changes);
         add(graph, EntityCodec.part(true, edge.getTarget(), graph), EntityCodec.adjacency(false, type, edge.getTarget(), edgeId, graph), ByteString.EMPTY, true, changes);
-        for (IndexDefinition index : graph.getIndexesList()) if (!index.getNode() && index.getTypeName().equals(edge.getType())) {
+        for (IndexDefinition index : graph.getIndexesList()) if (!index.getPending() && !index.getNode() && index.getTypeName().equals(edge.getType())) {
             ByteString key = EntityCodec.indexEntry(index, edge, graph);
             if (key != null) add(graph, index.getUnique() ? PartitionRouter.partOf(key.toByteArray(), graph.getPartitions()) : EntityCodec.part(false, edgeId, graph), key, ByteString.EMPTY, true, changes);
         }
@@ -888,7 +949,7 @@ public final class DistributedGraph {
             add(graph, part, EntityCodec.directoryKey(vertex, graph), ByteString.EMPTY, true, changes);
             if (node != null) {
                 add(graph, part, EntityCodec.key(node, graph), ByteString.EMPTY, true, changes);
-                for (IndexDefinition index : graph.getIndexesList()) if (index.getNode() && index.getTypeName().equals(node.getType())) {
+                for (IndexDefinition index : graph.getIndexesList()) if (!index.getPending() && index.getNode() && index.getTypeName().equals(node.getType())) {
                     ByteString key = EntityCodec.indexEntry(index, node, graph);
                     if (key != null) add(graph, index.getUnique() ? PartitionRouter.partOf(key.toByteArray(), graph.getPartitions()) : part, key, ByteString.EMPTY, true, changes);
                 }

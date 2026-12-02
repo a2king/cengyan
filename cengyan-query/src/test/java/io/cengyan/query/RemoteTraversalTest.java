@@ -1,5 +1,6 @@
 package io.cengyan.query;
 
+import io.cengyan.CengyanException;
 import io.cengyan.distributed.EntityCodec;
 import io.cengyan.distributed.StorageGateway;
 import io.cengyan.distributed.TransactionEngine;
@@ -8,6 +9,8 @@ import io.cengyan.parser.Gql;
 import io.cengyan.parser.Stmt;
 import io.cengyan.protocol.proto.ClusterProtocol.Entity;
 import io.cengyan.protocol.proto.ClusterProtocol.GraphDefinition;
+import io.cengyan.protocol.proto.ClusterProtocol.PropertyDefinition;
+import io.cengyan.protocol.proto.ClusterProtocol.TypeDefinition;
 import io.cengyan.protocol.proto.ClusterProtocol.Value;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -24,26 +27,33 @@ import static org.junit.jupiter.api.Assertions.*;
 /** 路径查询的起点下推、最短路和读缓存。存储换成内存图，统计每类读取的次数。 */
 class RemoteTraversalTest {
     @TempDir Path work;
-    static final GraphDefinition GRAPH = GraphDefinition.newBuilder().setId(7).setName("G").setPartitions(4).build();
+    static final GraphDefinition GRAPH = GraphDefinition.newBuilder().setId(7).setName("G").setPartitions(4)
+            .addTypes(TypeDefinition.newBuilder().setName("inv").setNode(false)
+                    .addProperties(PropertyDefinition.newBuilder().setName("conprop").setType("DOUBLE").setNullable(true)))
+            .build();
 
     /** 内存图：读点、读邻接边都计数，扫描直接失败。 */
     static final class Graph implements RemoteQueryEngine.Reads {
         final Map<Value, Entity> nodes = new LinkedHashMap<>();
         final List<Entity> edges = new ArrayList<>();
         final Map<String, Integer> neighborReads = new HashMap<>();
+        final Set<Value> readVertices = new HashSet<>();
         int nodeReads;
 
         Graph node(String id, String type) {
             nodes.put(EntityCodec.value(id), Entity.newBuilder().setNode(true).setType(type).setId(EntityCodec.value(id)).build());
             return this;
         }
-        Graph inv(String from, String to, double conprop) {
-            edges.add(Entity.newBuilder().setNode(false).setType("inv").setId(EntityCodec.value(from + ">" + to))
-                    .setSource(EntityCodec.value(from)).setTarget(EntityCodec.value(to)).putProperties("conprop", EntityCodec.value(conprop)).build());
+        Graph inv(String from, String to, Object conprop) {
+            var edge = Entity.newBuilder().setNode(false).setType("inv").setId(EntityCodec.value(from + ">" + to))
+                    .setSource(EntityCodec.value(from)).setTarget(EntityCodec.value(to));
+            if (conprop != null) edge.putProperties("conprop", EntityCodec.value(conprop));
+            edges.add(edge.build());
             return this;
         }
         @Override public Entity node(GraphDefinition graph, String type, Value id, TransactionEngine.QueryScope scope) {
             nodeReads++;
+            readVertices.add(id);
             Entity found = nodes.get(id);
             return found == null || (!type.isEmpty() && !type.equals(found.getType())) ? null : found;
         }
@@ -168,6 +178,8 @@ class RemoteTraversalTest {
         var reference = run(engine(graph), gql);
         try (var memory = QueryMemory.open(16L << 20)) {
             assertEquals(List.of(List.of(4L)), engine(graph).run(GRAPH, count, Map.of(), () -> false).rows());
+            String anonymous = match.replace("(t:org)", "(:org)") + "RETURN count(*) AS n";
+            assertEquals(List.of(List.of(4L)), optimized(graph, anonymous, "128B").rows());
             var result = engine(graph).run(GRAPH, grouped, Map.of(), () -> false);
             assertEquals(reference, result);
             var limit = engine(graph, "128B");
@@ -175,6 +187,132 @@ class RemoteTraversalTest {
                     () -> limit.run(GRAPH, grouped, Map.of(), () -> false)).code());
         }
         try (var files = java.nio.file.Files.list(work)) { assertEquals(0, files.count()); }
+    }
+
+    @Test
+    void 股东标量聚合复用CAST语义并按过滤和分页统计分组() throws Exception {
+        var graph = new Graph().node("s", "org").node("a", "org").node("b", "org").node("t", "org")
+                .node("missing", "org").node("otherLabel", "person").inv("a", "s", 1.0).inv("b", "s", "0.5")
+                .inv("t", "a", 0.25).inv("t", "b", "0.5").inv("missing", "s", null).inv("otherLabel", "s", "非法数字");
+        String match = "MATCH p = (s:org)<-[e:inv]-{1,7}(t:org) WHERE id(s) = 's' ";
+        String grouped = match + "LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * coalesce(CAST(rel.conprop AS DOUBLE), 0.0)) "
+                + "RETURN id(t) AS end_node, sum(w) AS total GROUP BY end_node ";
+        String sort = " ORDER BY total DESC, end_node ASC";
+        String next = " NEXT RETURN COUNT(*) AS total";
+        var reference = run(engine(graph), grouped + "FILTER total >= 0.5" + sort);
+        assertEquals(List.of(List.of("a", 1.0), List.of("b", 0.5), List.of("t", 0.5)), reference.rows());
+        try (var memory = QueryMemory.open(16L << 20)) {
+            var parsed = (Stmt.Select) Gql.parse(grouped + "FILTER total >= 0.5" + sort);
+            assertNotNull(SpillPathQuery.plan(parsed));
+            assertEquals(reference, engine(graph).run(GRAPH, parsed, Map.of(), () -> false));
+            var strict = optimized(graph, grouped + "FILTER total > 0.5" + next, "1GB");
+            assertEquals(List.of("total"), strict.columns());
+            assertEquals(List.of(List.of(1L)), strict.rows());
+            assertEquals(List.of(List.of(3L)), optimized(graph, grouped + "FILTER total >= 0.5" + next, "1GB").rows());
+            assertEquals(List.of(List.of(1L)), optimized(graph, grouped + "FILTER total >= 0.5" + sort + " SKIP 1 LIMIT 1" + next, "1GB").rows());
+            assertEquals(List.of(List.of(0L)), optimized(graph, grouped + "FILTER total >= 0.5 SKIP 3" + next, "1GB").rows());
+            assertEquals(List.of(List.of(0L)), optimized(graph, grouped.replace("'s'", "'missing-start'") + next, "1GB").rows());
+            graph.node("bad", "org").inv("bad", "s", "非法数字");
+            assertEquals("不能转换成 DOUBLE",
+                    assertThrows(CengyanException.class, () -> optimized(graph, grouped + next, "1GB")).getMessage());
+        }
+        try (var files = java.nio.file.Files.list(work)) { assertEquals(0, files.count()); }
+    }
+
+    @Test
+    void 按终点计数与可选明细保持通用执行结果() throws Exception {
+        var graph = new Graph().node("s", "org").node("a", "org").node("b", "org").node("t", "org")
+                .inv("a", "s", 0.6).inv("b", "s", 0.4).inv("t", "a", 1.0).inv("t", "b", 1.0);
+        String match = "MATCH p = (s:org)<-[e:inv]-{1,7}(t:org) WHERE id(s) = 's' ";
+        for (String gql : List.of(
+                match + "RETURN id(t) AS shareholder, COUNT(*) AS paths GROUP BY shareholder ORDER BY paths DESC, shareholder ASC",
+                match + "RETURN collect_list(relationships(p)) AS edge_list, id(t) AS shareholder, COUNT(*) AS paths "
+                        + "GROUP BY shareholder ORDER BY paths DESC, shareholder ASC",
+                match + "RETURN id(s) AS root, t AS shareholder, collect_list(nodes(p)) AS node_list, id(t) AS shareholder_id, COUNT(*) AS paths "
+                        + "GROUP BY shareholder, root ORDER BY paths DESC, shareholder_id ASC")) {
+            var reference = run(engine(graph), gql);
+            try (var memory = QueryMemory.open(16L << 20)) {
+                assertEquals(reference, optimized(graph, gql, "1GB"), gql);
+            }
+        }
+        String details = match + "LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * coalesce(rel.conprop, 0.0)) "
+                + "RETURN s AS start_node, t AS end_node, collect_list(nodes(p)) AS node_list, "
+                + "collect_list(relationships(p)) AS path_list, sum(w) AS total GROUP BY start_node, end_node FILTER total >= 0.5";
+        graph.nodes.compute(EntityCodec.value("t"), (id, node) -> node.toBuilder()
+                .putProperties("description", EntityCodec.value("x".repeat(2048))).build());
+        try (var memory = QueryMemory.open(16L << 20)) {
+            assertEquals(List.of(List.of(2L)), optimized(graph, details + " NEXT RETURN COUNT(*) AS total", "256B").rows());
+            assertEquals("QUERY_TEMP_LIMIT_EXCEEDED", assertThrows(io.cengyan.distributed.ClusterException.class,
+                    () -> optimized(graph, details, "256B")).code());
+            assertNull(optimized(graph, details + " NEXT RETURN COUNT(end_node) AS total", "1GB"));
+        }
+        try (var files = java.nio.file.Files.list(work)) { assertEquals(0, files.count()); }
+    }
+
+    private QueryResult optimized(Graph graph, String gql, String disk) {
+        return engine(graph, disk).spill(GRAPH, Gql.parse(gql), new ExprEval(Map.of(), false), () -> false);
+    }
+
+    private static final String HOP_FILTER = "WHERE id(s) = 's' AND e[0].conprop > 0.1 "
+            + "AND (e[1] IS NULL OR e[1].conprop > 0.2) AND (e[2] IS NULL OR e[2].conprop > 0.5) "
+            + "AND (e[3] IS NULL OR e[3].conprop > 0.5) ";
+
+    private static Graph graphWithPrunedBranches() {
+        var graph = new Graph();
+        for (String id : List.of("s", "a", "b", "c", "d", "f", "weak1", "weak2", "missing", "weak3", "weak4", "tail")) {
+            graph.node(id, "org");
+        }
+        return graph.inv("a", "s", 0.9).inv("weak1", "s", 0.1).inv("b", "a", 0.8).inv("weak2", "a", 0.2)
+                .inv("missing", "a", null).inv("c", "b", 0.8).inv("weak3", "b", 0.5).inv("d", "c", 0.8)
+                .inv("weak4", "c", 0.5).inv("f", "d", 0.01).inv("tail", "weak1", 0.9);
+    }
+
+    @Test
+    void TRAIL逐跳过滤在读取下一批顶点之前剪枝() throws Exception {
+        String match = "MATCH p = TRAIL (s:org)<-[e:inv]-{0,7}(t:org) ";
+        String output = "RETURN p AS path, size(relationships(p)) AS hops ORDER BY hops";
+        var reference = run(engine(graphWithPrunedBranches()), match + HOP_FILTER + "AND true " + output);
+        var graph = graphWithPrunedBranches();
+        var result = run(engine(graph), match + HOP_FILTER + output);
+        assertEquals(reference, result);
+        assertEquals(List.of("a", "b", "c", "d", "f"), result.rows().stream()
+                .map(row -> nodeIds(row.getFirst()).getLast()).toList());
+        for (String id : List.of("weak1", "weak2", "missing", "weak3", "weak4", "tail")) {
+            assertFalse(graph.readVertices.contains(EntityCodec.value(id)), id + " 在边到达下一层前已淘汰");
+            assertFalse(graph.neighborReads.containsKey(id + "<"));
+        }
+        String required = match + "WHERE id(s) = 's' AND e[1].conprop > 0.7 " + output;
+        assertEquals(run(engine(graphWithPrunedBranches()), required.replace("RETURN", "AND true RETURN")),
+                run(engine(graphWithPrunedBranches()), required));
+        String cycle = "MATCH p = TRAIL (s:org)<-[e:inv]-{0,4}(t:org) WHERE id(s) = 's' AND e[0].conprop > 0.1 RETURN size(relationships(p))";
+        var cyclic = new Graph().node("s", "org").node("a", "org").inv("a", "s", 0.8).inv("s", "a", 0.8);
+        assertEquals(Set.of(List.of(1L), List.of(2L)), Set.copyOf(run(engine(cyclic), cycle).rows()));
+    }
+
+    @Test
+    void WALK的计数和权重归并共用逐跳过滤() throws Exception {
+        String match = "MATCH p = (s:org)<-[e:inv]-{0,7}(t:org) ";
+        String grouped = "LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * coalesce(rel.conprop, 0.0)) "
+                + "RETURN t AS end_node, collect_list(nodes(p)) AS nodes_out, sum(w) AS total GROUP BY end_node "
+                + "FILTER total >= 0.5 ORDER BY total DESC LIMIT 10";
+        var expected = run(engine(graphWithPrunedBranches()), match + HOP_FILTER + "AND true " + grouped);
+        try (var memory = QueryMemory.open(16L << 20)) {
+            var graph = graphWithPrunedBranches();
+            var result = optimized(graph, match + HOP_FILTER + grouped, "1GB");
+            assertEquals(expected, result);
+            assertEquals(3, result.rows().size());
+            assertFalse(graph.readVertices.contains(EntityCodec.value("weak4")));
+
+            var all = optimized(graphWithPrunedBranches(), match + HOP_FILTER + "RETURN COUNT(*) AS n", "1GB");
+            assertEquals(List.of(List.of(5L)), all.rows());
+            var groups = optimized(graphWithPrunedBranches(), match + HOP_FILTER + grouped + " NEXT RETURN COUNT(*) AS n", "1GB");
+            assertEquals(List.of(List.of(3L)), groups.rows());
+
+            String optional = "WHERE id(s) = 's' AND (e[0] IS NULL OR e[0].conprop > $min) RETURN COUNT(*) AS n";
+            var parameters = new ExprEval(Map.of("min", 0.1), false);
+            var partial = engine(graphWithPrunedBranches()).spill(GRAPH, Gql.parse(match + optional), parameters, () -> false);
+            assertEquals(List.of(List.of(10L)), partial.rows());
+        }
     }
 
     @Test

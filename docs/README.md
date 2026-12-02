@@ -3,6 +3,7 @@
 ## 快速入口
 
 - [GQL 与层岩扩展总览](gql/00-和标准相比.md)
+- [多跳路径聚合与逐跳剪枝](gql/07-多跳和过程.md#固定起点的逐跳剪枝)
 - [批量导入](bulk-import.md)
 - [分布式实体计数与升级说明](distributed-count-store.md)
 - [多机器存储与独立计算集群方案](distributed-architecture.md)

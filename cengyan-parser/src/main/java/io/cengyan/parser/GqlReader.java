@@ -2157,6 +2157,8 @@ final class GqlReader {
                 } finally {
                     sliceDepth--;
                 }
+            } else if (expr instanceof Expr.Index && take(Kind.DOT)) {
+                expr = new Expr.Field(expr, ident());
             } else {
                 return expr;
             }
