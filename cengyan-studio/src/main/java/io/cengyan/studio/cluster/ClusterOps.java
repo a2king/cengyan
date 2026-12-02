@@ -6,6 +6,7 @@ import com.google.protobuf.ByteString;
 import io.cengyan.distributed.ClusterException;
 import io.cengyan.distributed.DistributedCatalog;
 import io.cengyan.distributed.StorageGateway;
+import io.cengyan.protocol.proto.ClusterProtocol.DataGroupSpec;
 import io.cengyan.studio.cluster.ClusterState.NodeSpec;
 import io.cengyan.studio.cluster.ClusterState.Role;
 
@@ -57,13 +58,88 @@ class ClusterOps {
 
     /** 重启前把该节点各分片的内存表刷进本地库，避免启动时再复制一份数据。 */
     void flushStorage(ClusterState state, NodeSpec node) {
+        flushStorage(state, node, "");
+    }
+
+    boolean flushStorage(ClusterState state, NodeSpec node, String maintenanceId) {
         try (StorageGateway gateway = gateway(state)) {
             var response = gateway.direct(new InetSocketAddress(ConfigRenderer.host(state, node), node.rpcPort()),
-                    "maintenance.flush", ByteString.EMPTY, Duration.ofMinutes(10));
+                    "maintenance.flush", ByteString.copyFromUtf8(maintenanceId), Duration.ofMinutes(10));
             if (!response.getCode().equals("OK")) throw new ClusterError(response.getCode(), response.getMessage());
+            return response.getBody().toStringUtf8().equals("planned-restart");
         } catch (ClusterException ex) {
             throw new ClusterError(ex.code(), ex.getMessage(), ex);
         }
+    }
+
+    ObjectNode storageRestartFloor(ClusterState state, NodeSpec node) {
+        try (StorageGateway gateway = gateway(state)) {
+            Map<String, JsonNode> local = localShards(gateway, state, node);
+            ObjectNode floor = ClusterStore.JSON.createObjectNode();
+            for (var graph : new DistributedCatalog(gateway).graphs()) {
+                if (!graph.getState().equals("ACTIVE")) continue;
+                var keys = new ArrayList<ByteString>();
+                for (int part = 0; part < graph.getPartitions(); part++) keys.add(StorageGateway.groupKey(graph.getId(), part));
+                var routes = gateway.getMany(0, 0, keys);
+                for (int part = 0; part < graph.getPartitions(); part++) {
+                    var raw = routes.get(part);
+                    if (raw == null) throw new ClusterError("PROGRESS", "缺少分片路由 " + graph.getId() + "/" + part);
+                    var spec = DataGroupSpec.parseFrom(raw);
+                    if (spec.getMembersList().stream().noneMatch(member -> member.getNodeId().equals(node.id()))) continue;
+                    String key = graph.getId() + "/" + part;
+                    JsonNode shard = local.get(key);
+                    if (shard == null || shard.path("appliedIndex").asLong(-1) < 0)
+                        throw new ClusterError("PROGRESS", "本地分片尚未就绪 " + key);
+                    floor.put(key, shard.path("appliedIndex").asLong());
+                }
+            }
+            return floor;
+        } catch (IOException ex) {
+            throw new ClusterError("PROTOCOL_ERROR", "读取重启前分片位置失败", ex);
+        }
+    }
+
+    void checkStorageRestart(ClusterState state, NodeSpec node, String floorJson) {
+        try (StorageGateway gateway = gateway(state)) {
+            JsonNode floor = ClusterStore.JSON.readTree(floorJson);
+            Map<String, JsonNode> local = localShards(gateway, state, node);
+            var checks = new ArrayList<java.util.function.Supplier<String>>();
+            floor.fields().forEachRemaining(entry -> {
+                String key = entry.getKey();
+                JsonNode shard = local.get(key);
+                if (shard == null || shard.path("appliedIndex").asLong(-1) < entry.getValue().asLong()
+                        || shard.path("leaderId").asText().isEmpty())
+                    throw new ClusterError("PROGRESS", "本地分片正在恢复 " + key);
+                checks.add(() -> {
+                    try {
+                        var response = gateway.call(shard.path("graphId").asLong(), shard.path("partId").asInt(),
+                                "data.membership", "", ByteString.EMPTY, Duration.ofSeconds(2));
+                        var membership = ClusterStore.JSON.readTree(response.getBody().toByteArray());
+                        boolean voter = false;
+                        for (var member : membership.path("voters")) voter |= member.asText().equals(node.id());
+                        return voter && !membership.path("transitional").asBoolean(true)
+                                && shard.path("appliedIndex").asLong() >= membership.path("commitIndex").asLong(Long.MAX_VALUE)
+                                ? "" : key;
+                    } catch (IOException | RuntimeException ex) { return key; }
+                });
+            });
+            List<String> pending = StorageGateway.parallel(checks, 8).stream().filter(key -> !key.isEmpty()).toList();
+            if (!pending.isEmpty()) throw new ClusterError("PROGRESS", "仍有 " + pending.size()
+                    + " 个分片等待 Leader 或应用日志，首个 " + pending.getFirst());
+        } catch (IOException ex) {
+            throw new ClusterError("PROTOCOL_ERROR", "读取 Storage 恢复状态失败", ex);
+        }
+    }
+
+    private Map<String, JsonNode> localShards(StorageGateway gateway, ClusterState state, NodeSpec node) throws IOException {
+        var reply = gateway.direct(new InetSocketAddress(ConfigRenderer.host(state, node), node.rpcPort()),
+                "ops.shards", ByteString.copyFromUtf8("readiness"), Duration.ofSeconds(5));
+        if (!reply.getCode().equals("OK")) throw new ClusterError(reply.getCode(), reply.getMessage());
+        Map<String, JsonNode> local = new HashMap<>();
+        for (JsonNode shard : ClusterStore.JSON.readTree(reply.getBody().toByteArray()).path("shards")) {
+            local.put(shard.path("graphId").asLong() + "/" + shard.path("partId").asInt(), shard);
+        }
+        return local;
     }
 
     boolean transferLeader(ClusterState state, String nodeId) {

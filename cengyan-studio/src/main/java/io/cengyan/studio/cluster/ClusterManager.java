@@ -20,6 +20,7 @@ public final class ClusterManager implements AutoCloseable {
     final ClusterOps ops;
     final RemoteShell.Factory shells;
     final TaskRunner tasks;
+    final java.time.Duration storageRecoveryTimeout;
     /** 添加服务器时的 root 密码，只在内存中保存到免密登录验证通过为止，不写盘。 */
     final Map<String, String> passwords = new ConcurrentHashMap<>();
     /** Studio 本地没有、但到服务器上读过摘要的程序包：程序包 ID → 文件名 → SHA-256。 */
@@ -27,9 +28,14 @@ public final class ClusterManager implements AutoCloseable {
     private OpsMonitor opsMonitor;
 
     public static ClusterManager open(Path home) throws IOException {
+        return open(home, java.time.Duration.ofMinutes(30));
+    }
+
+    public static ClusterManager open(Path home, java.time.Duration storageRecoveryTimeout) throws IOException {
         Path data = home.resolve("data");
         ClusterStore store = new ClusterStore(data);
-        ClusterManager manager = new ClusterManager(store, new Bundle(home), new ClusterOps(), new SshShell.Factory(store.dataDir()));
+        ClusterManager manager = new ClusterManager(store, new Bundle(home), new ClusterOps(),
+                new SshShell.Factory(store.dataDir()), storageRecoveryTimeout);
         try {
             manager.opsMonitor = OpsMonitor.start(manager);
             return manager;
@@ -40,6 +46,11 @@ public final class ClusterManager implements AutoCloseable {
     }
 
     ClusterManager(ClusterStore store, Bundle bundle, ClusterOps ops, RemoteShell.Factory shells) throws IOException {
+        this(store, bundle, ops, shells, java.time.Duration.ofMinutes(30));
+    }
+
+    ClusterManager(ClusterStore store, Bundle bundle, ClusterOps ops, RemoteShell.Factory shells,
+                   java.time.Duration storageRecoveryTimeout) throws IOException {
         this.store = store;
         this.bundle = bundle;
         this.packages = new Packages(store.dataDir().resolve("packages"), bundle.home().resolve("inbox"));
@@ -49,6 +60,7 @@ public final class ClusterManager implements AutoCloseable {
         this.renderer = new ConfigRenderer(catalog);
         this.ops = ops;
         this.shells = shells;
+        this.storageRecoveryTimeout = storageRecoveryTimeout;
         ClusterPlans plans = new ClusterPlans(this);
         this.tasks = new TaskRunner(store.dataDir(), plans::plan);
     }

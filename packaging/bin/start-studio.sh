@@ -24,6 +24,7 @@ DB_HOST=127.0.0.1
 DB_PORT=19669
 GRAPH_MAX_NODES=2000
 TABLE_MAX_NODES=2000
+STORAGE_RECOVERY_TIMEOUT_SECONDS=1800
 COMPUTE_HOST=
 COMPUTE_PORT=0
 COMPUTE_USER=
@@ -38,6 +39,7 @@ if [[ -f "$APP_HOME/config/studio.properties" ]]; then
     [[ -n "$(value_for db_port)" ]] && DB_PORT="$(value_for db_port)"
     [[ -n "$(value_for graph_max_nodes)" ]] && GRAPH_MAX_NODES="$(value_for graph_max_nodes)"
     [[ -n "$(value_for table_max_nodes)" ]] && TABLE_MAX_NODES="$(value_for table_max_nodes)"
+    [[ -n "$(value_for storage_recovery_timeout_seconds)" ]] && STORAGE_RECOVERY_TIMEOUT_SECONDS="$(value_for storage_recovery_timeout_seconds)"
     [[ -n "$(value_for compute_host)" ]] && COMPUTE_HOST="$(value_for compute_host)"
     [[ -n "$(value_for compute_port)" ]] && COMPUTE_PORT="$(value_for compute_port)"
     [[ -n "$(value_for compute_user)" ]] && COMPUTE_USER="$(value_for compute_user)"
@@ -64,6 +66,7 @@ nohup "$JAVA_EXE" "-Djava.net.preferIPv4Stack=true" "-Djava.util.logging.config.
     --db-port "$DB_PORT" \
     --graph-max-nodes "$GRAPH_MAX_NODES" \
     --table-max-nodes "$TABLE_MAX_NODES" \
+    --storage-recovery-timeout-seconds "$STORAGE_RECOVERY_TIMEOUT_SECONDS" \
     --compute-host "$COMPUTE_HOST" \
     --compute-port "$COMPUTE_PORT" \
     --compute-user "$COMPUTE_USER" \

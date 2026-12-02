@@ -74,7 +74,8 @@ public final class StudioServer implements AutoCloseable {
 
     public static StudioServer start(StudioConfig config) throws IOException {
         io.cengyan.studio.cluster.ClusterManager cluster = config.home().isBlank() ? null
-                : io.cengyan.studio.cluster.ClusterManager.open(java.nio.file.Path.of(config.home()));
+                : io.cengyan.studio.cluster.ClusterManager.open(java.nio.file.Path.of(config.home()),
+                        java.time.Duration.ofSeconds(config.storageRecoveryTimeoutSeconds()));
         DbClient db = new DbClient(() -> {
             if (cluster != null) {
                 var target = cluster.databaseTarget();
