@@ -56,6 +56,70 @@ class ScopedRelationshipQueryTest {
         }
     }
 
+    @Test void fixedEndpointScalarsAndListsUseTheSameScopedMatchAcrossEdgeTypes() throws Exception {
+        try (var fixture = new Fixture()) {
+            var c = EntityCodec.value("c");
+            var d = EntityCodec.value("d");
+            fixture.addNode(c);
+            fixture.addNode(d);
+            fixture.addRelationship("fr", "ab", fixture.source, fixture.target);
+            fixture.addRelationship("fr", "ad", fixture.source, d);
+            fixture.addRelationship("fr", "cb", c, fixture.target);
+            fixture.addRelationship("fr", "cd", c, d);
+            fixture.addRelationship("inv_skr", "other-ab", fixture.source, fixture.target);
+
+            String pattern = "MATCH (a)-[e:fr]->(b) ";
+            String projection = " RETURN e.id AS edge, id(b) AS dst";
+            var params = Map.<String, Object>of("id", "a", "srcs", List.of("a", "c", "c", "missing"),
+                    "dsts", Arrays.asList("b", "d", "d", null), "dst", "b");
+            assertEquals(List.of(List.of("b"), List.of("d")), execute(fixture, "inline",
+                    "MATCH (a {id: $id})-[e:fr]->(b) RETURN b.id AS dst", params).rows());
+            assertEquals(List.of(List.of("ab", "b"), List.of("ad", "d")),
+                    execute(fixture, "source-equality", pattern + "WHERE id(a) = $id" + projection, params).rows());
+            assertEquals(List.of(List.of("ab", "b"), List.of("cb", "b")), execute(fixture, "many-one",
+                    "MATCH (a:org)-[e:fr]->(b {id: $dst}) WHERE id(a) IN $srcs" + projection, params).rows());
+            assertEquals(List.of(List.of("ab", "b"), List.of("ad", "d")), execute(fixture, "one-many",
+                    pattern + "WHERE $id = id(a) AND b.id IN ['b', 'd', NULL]" + projection, params).rows());
+            String many = pattern + "WHERE a.id IN $srcs AND id(b) IN $dsts" + projection;
+            QueryResult scoped = execute(fixture, "many-many", many, params);
+            assertEquals(List.of(List.of("ab", "b"), List.of("ad", "d"), List.of("cb", "b"), List.of("cd", "d")), scoped.rows());
+            assertTrue(execute(fixture, "empty-list", pattern + "WHERE a.id IN $srcs AND id(b) IN []" + projection, params).rows().isEmpty());
+            assertTrue(execute(fixture, "disjoint", pattern + "WHERE id(a) = $id AND a.id IN ['c']" + projection, params).rows().isEmpty());
+            assertEquals(List.of(List.of("b")), execute(fixture, "different-type",
+                    "MATCH (a)-[:inv_skr]->(b) WHERE a.id IN $srcs AND id(b) IN $dsts RETURN b.id", params).rows());
+            assertEquals(0, fixture.transactionScans);
+            assertEquals(scoped, execute(fixture, "regular-view", many + " ORDER BY edge", params));
+            assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+        }
+    }
+
+    @Test void endpointDeleteRemovesParallelEdgesAndLeavesOtherEndpointsAndTypes() throws Exception {
+        try (var fixture = new Fixture()) {
+            var c = EntityCodec.value("c");
+            var d = EntityCodec.value("d");
+            fixture.addNode(c);
+            fixture.addNode(d);
+            fixture.addRelationship("fr", "ab-1", fixture.source, fixture.target);
+            fixture.addRelationship("fr", "ab-2", fixture.source, fixture.target);
+            fixture.addRelationship("fr", "ad", fixture.source, d);
+            fixture.addRelationship("fr", "cb", c, fixture.target);
+            fixture.addRelationship("fr", "cd", c, d);
+            fixture.addRelationship("inv_skr", "other-ab", fixture.source, fixture.target);
+
+            String pair = "MATCH (a {id: $src})-[e:fr]->(b {id: $dst}) DELETE e";
+            assertEquals(2, execute(fixture, "delete-pair", pair, PARAMS).rowsAffected());
+            assertEquals(2, execute(fixture, "delete-pair", pair, PARAMS).rowsAffected());
+            var endpoints = Map.<String, Object>of("srcs", List.of("a", "c"), "dsts", List.of("d", "missing"));
+            assertEquals(2, execute(fixture, "delete-many", "MATCH (a)-[e:fr]->(b) "
+                    + "WHERE id(a) IN $srcs AND b.id IN $dsts DELETE e", endpoints).rowsAffected());
+            assertEquals(List.of(List.of("cb")), execute(fixture, "remaining-fr",
+                    "MATCH (a)-[e:fr]->(b) WHERE a.id IN $srcs RETURN e.id", endpoints).rows());
+            assertEquals(List.of(List.of("other-ab")), execute(fixture, "remaining-other",
+                    "MATCH (a)-[e:inv_skr]->(b) WHERE a.id IN $srcs RETURN e.id", endpoints).rows());
+            assertEquals(0, fixture.transactionScans);
+        }
+    }
+
     @Test void aNewTransactionBetweenPassesRebuildsTheReadView() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.beforeSecondAdjacencyRead = () -> fixture.addVersionedEdge("new-transaction", TransactionState.COMMITTED, false);
@@ -87,6 +151,18 @@ class ScopedRelationshipQueryTest {
             execute(fixture, "insert", INSERT, PARAMS);
             fixture.afterWritePlan = () -> fixture.replaceEdgeName("concurrent");
             var failure = assertThrows(ClusterException.class, () -> execute(fixture, "delete", DELETE, PARAMS));
+            assertEquals("WRITE_CONFLICT", failure.code());
+            assertRelation(fixture, "read-concurrent", "concurrent");
+            assertEquals(0, fixture.transactionScans);
+        }
+    }
+
+    @Test void endpointDeleteAlsoChecksAnEdgeThatChangedAfterPlanning() throws Exception {
+        try (var fixture = new Fixture()) {
+            execute(fixture, "insert", INSERT, PARAMS);
+            fixture.afterWritePlan = () -> fixture.replaceEdgeName("concurrent");
+            var failure = assertThrows(ClusterException.class, () -> execute(fixture, "delete",
+                    "MATCH (a)-[e:inv_skr]->(b) WHERE a.id = $src AND b.id IN [$dst] DELETE e", PARAMS));
             assertEquals("WRITE_CONFLICT", failure.code());
             assertRelation(fixture, "read-concurrent", "concurrent");
             assertEquals(0, fixture.transactionScans);
@@ -205,7 +281,8 @@ class ScopedRelationshipQueryTest {
                         .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true)))
                 .addTypes(TypeDefinition.newBuilder().setName("inv_skr").setId(1)
                         .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true))
-                        .addProperties(PropertyDefinition.newBuilder().setName("conprop").setType("DOUBLE").setNullable(true))).build();
+                        .addProperties(PropertyDefinition.newBuilder().setName("conprop").setType("DOUBLE").setNullable(true)))
+                .addTypes(TypeDefinition.newBuilder().setName("fr").setId(2)).build();
         final Value source = EntityCodec.value("a"), target = EntityCodec.value("b"), edgeId = EntityCodec.value("ab");
         final Map<Address, ByteString> values = new LinkedHashMap<>();
         final RpcServer rpc;
@@ -248,6 +325,11 @@ class ScopedRelationshipQueryTest {
 
         void addVersionedEdge(String id, TransactionState state, boolean compensation) {
             putVersionedEdge(edge("one"), id, state, compensation);
+        }
+
+        void addRelationship(String type, String id, Value from, Value to) {
+            var edge = Entity.newBuilder().setType(type).setId(EntityCodec.value(id)).setSource(from).setTarget(to).build();
+            putVersionedEdge(edge, type + "-" + id, TransactionState.COMMITTED, false);
         }
 
         void putDecision(int coordinator, String id, TransactionState state) {
