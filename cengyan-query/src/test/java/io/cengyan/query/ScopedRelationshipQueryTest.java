@@ -123,6 +123,35 @@ class ScopedRelationshipQueryTest {
         }
     }
 
+    @Test void nextCountAfterOneHopTrailCountsFilteredGroupsInsteadOfPaths() throws Exception {
+        try (var fixture = new Fixture()) {
+            var c = EntityCodec.value("c");
+            fixture.addNode(c);
+            var first = fixture.edge("first").toBuilder().putProperties("conprop", EntityCodec.value(0.3)).build();
+            fixture.putVersionedEdge(first, "count-first", TransactionState.COMMITTED, false);
+            fixture.putVersionedEdge(first.toBuilder().setId(EntityCodec.value("ab-second")).build(),
+                    "count-second", TransactionState.COMMITTED, false);
+            fixture.putVersionedEdge(first.toBuilder().setId(EntityCodec.value("cb")).setSource(c)
+                    .putProperties("conprop", EntityCodec.value(0.2)).build(), "count-filtered", TransactionState.COMMITTED, false);
+            for (int i = 0; i < 2048; i++) fixture.putDecision(i % 64, "count-unrelated-" + i, TransactionState.COMMITTED);
+            String left = TRAIL.replace("{0,7}", "{1,1}").replace(" SKIP 0 LIMIT 10", "");
+            var params = Map.<String, Object>of("id", "b");
+            var result = execute(fixture, "trail-count", left + "NEXT RETURN count(*)", params);
+            assertEquals(List.of("count(*)"), result.columns());
+            assertEquals(List.of(List.of(1L)), result.rows());
+            var alias = execute(fixture, "trail-count-alias", left + "NEXT RETURN COUNT(*) AS total", params);
+            assertEquals(List.of("total"), alias.columns());
+            assertEquals(result.rows(), alias.rows());
+            assertEquals(List.of(List.of(0L)), execute(fixture, "trail-count-paginated", left + "SKIP 1 LIMIT 10 NEXT RETURN count(*)", params).rows());
+            assertEquals(List.of(List.of(0L)), execute(fixture, "trail-count-empty", left + "NEXT RETURN count(*)", Map.of("id", "missing")).rows());
+            assertEquals(0, fixture.transactionScans);
+            var legacy = execute(fixture, "trail-count-legacy", left.replace("LET path_conprop", "AND 1 = 1\nLET path_conprop")
+                    + "NEXT RETURN count(*)", params);
+            assertEquals(legacy, result);
+            assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+        }
+    }
+
     @Test void trailFallbackRestartsWhenANewVersionAppearsOnTheSecondPass() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.watchedAdjacency = EntityCodec.adjacencyPrefix(false, "inv_skr", fixture.target, fixture.graph);

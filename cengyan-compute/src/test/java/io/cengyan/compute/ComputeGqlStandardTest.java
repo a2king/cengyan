@@ -96,8 +96,12 @@ class ComputeGqlStandardTest {
             ok(trailResult);
             assertEquals(1, trailResult.path("rows").size());
             assertEquals(0.6, trailResult.path("rows").get(0).get(4).asDouble(), 1e-9);
+            String trailCount = localTrail.replace("{0,7}", "{1,1}").replace(" SKIP 0 LIMIT 10", "") + "NEXT RETURN count(*)";
+            var countedTrail = call(writer, reader, query(token, "企业", trailCount));
+            ok(countedTrail);
+            assertEquals(JSON.readTree("[[1]]"), countedTrail.path("rows"));
             var afterTrail = call(writer, reader, trailMetrics).path("transactionReadPaths");
-            assertEquals(beforeTrail.path("scopedTrails").asLong() + 1, afterTrail.path("scopedTrails").asLong());
+            assertEquals(beforeTrail.path("scopedTrails").asLong() + 2, afterTrail.path("scopedTrails").asLong());
             assertEquals(beforeTrail.path("fullViewScanPages").asLong(), afterTrail.path("fullViewScanPages").asLong());
 
             ObjectNode update = query(token, "企业", "MATCH (a:公司 {id: 'a'}) SET a.注册资本 = 100.0 REMOVE a.备注 RETURN a.注册资本 AS 资本, a.备注 AS 备注");

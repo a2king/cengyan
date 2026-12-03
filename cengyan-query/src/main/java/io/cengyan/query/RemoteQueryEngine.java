@@ -187,9 +187,9 @@ public final class RemoteQueryEngine {
         // USE and Schema/catalog operations must not depend on Data Group availability.
         // Data-reading children of composite queries still establish/share their normal transaction view.
         if (statement instanceof Stmt.Use) return QueryResult.changed(0);
-        if (needsGraph && queryScope == null && incoming == null && statement instanceof Stmt.Select select) {
-            var trail = scopedTrail(graph, select, eval);
-            if (trail != null) return scopedTrailSelect(graph, select, trail, params, eval, canceled);
+        if (needsGraph && queryScope == null && incoming == null) {
+            var optimized = tryScopedTrail(graph, statement, params, eval, canceled);
+            if (optimized != null) return optimized;
         }
         boolean insertWithoutScope = queryScope == null && standaloneInsert(statement);
         if (needsGraph && !(statement instanceof Stmt.Show || statement instanceof Stmt.Describe
@@ -682,6 +682,25 @@ public final class RemoteQueryEngine {
     private static boolean simpleTrailNode(Stmt.NodePat node) {
         return node.variable() != null && node.typeName() != null && node.properties().isEmpty() && node.where() == null
                 && (node.label() == null || node.label() instanceof Stmt.Label.One);
+    }
+
+    private QueryResult tryScopedTrail(GraphDefinition graph, Stmt statement, Map<String, Object> params,
+                                      ExprEval eval, BooleanSupplier canceled) {
+        SpillPathQuery.Column count = null;
+        if (statement instanceof Stmt.Next next) {
+            if (!next.yield().isEmpty() || !(next.right() instanceof Stmt.Select right) || !right.clauses().isEmpty()) return null;
+            count = SpillPathQuery.plainCount(right);
+            if (count == null) return null;
+            statement = next.left();
+        }
+        if (!(statement instanceof Stmt.Select select)) return null;
+        var trail = scopedTrail(graph, select, eval);
+        if (trail == null) return null;
+        var result = scopedTrailSelect(graph, select, trail, params, eval, canceled);
+        if (count == null) return result;
+        check(canceled);
+        // NEXT counts the rows after the left side's grouping, FILTER, SKIP and LIMIT.
+        return new QueryResult(List.of(count.name()), List.of(List.of((long) result.rows().size())), 0);
     }
 
     private QueryResult scopedTrailSelect(GraphDefinition graph, Stmt.Select select, ScopedTrail trail,
