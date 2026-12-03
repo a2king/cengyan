@@ -296,6 +296,7 @@ message SchemaMigrationTask {
 message GqlWritePlan {
   bytes digest = 1; repeated Entity updates = 2; repeated Entity deletes = 3; bool completed = 4; uint64 affected = 5;
   repeated Entity expected_entities = 6;
+  bool check_edge_deletes = 7;
 }
 message IndexBuildTask {
   string request_id = 1;

@@ -820,6 +820,7 @@ public final class ComputeServer implements AutoCloseable {
         result.put("clientFailedTotal", clientFailed.get());
         result.put("clientBytesInTotal", clientBytesIn.get());
         result.put("clientBytesOutTotal", clientBytesOut.get());
+        result.set("transactionReadPaths", JSON.valueToTree(RemoteQueryEngine.transactionReadPaths()));
         var memory = ManagementFactory.getMemoryMXBean();
         var threads = ManagementFactory.getThreadMXBean();
         result.put("heapUsedBytes", memory.getHeapMemoryUsage().getUsed());
