@@ -25,6 +25,17 @@ class ScopedRelationshipQueryTest {
     private static final String MATCH = "MATCH (a:org {id: $src})-[e:inv_skr]->(b) RETURN e, b.id AS dst";
     private static final String SET = "MATCH (a:org {id: $src})-[e:inv_skr {id: $edge}]->(b) SET e.name = $name";
     private static final String DELETE = "MATCH (a:org {id: $src})-[e:inv_skr {id: $edge}]->(b) DELETE e";
+    private static final String TRAIL = """
+            MATCH p = TRAIL (start:org)<-[e:inv_skr]-{0,7}(shareholder:org)
+            WHERE id(start) = $id AND e[0].conprop > 0.1
+            AND (e[1] IS NULL OR e[1].conprop > 0.2)
+            AND (e[2] IS NULL OR e[2].conprop > 0.5)
+            AND (e[3] IS NULL OR e[3].conprop > 0.5)
+            LET path_conprop = REDUCE(acc = 1, rel IN relationships(p) | acc * rel.conprop)
+            RETURN properties(start) AS start_node, properties(shareholder) AS end_node,
+            collect_list(nodes(p)) AS node_list, collect_list(relationships(p)) AS path_list,
+            sum(path_conprop) AS total_conprop GROUP BY start_node, end_node FILTER total_conprop >= 0.5 SKIP 0 LIMIT 10
+            """;
     private static final Map<String, Object> PARAMS = Map.of("src", "a", "dst", "b", "edge", "ab", "name", "one");
     @TempDir Path temporary;
 
@@ -93,6 +104,57 @@ class ScopedRelationshipQueryTest {
         }
     }
 
+    @Test void fixedStartTrailIgnoresUnrelatedTransactionHistoryAndPreservesResults() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.addNode(EntityCodec.value("c"));
+            fixture.addVersionedEdge("known-ab", TransactionState.COMMITTED, false);
+            fixture.putVersionedEdge(fixture.edge("two").toBuilder().setId(EntityCodec.value("ca"))
+                    .setSource(EntityCodec.value("c")).setTarget(fixture.source).build(), "known-ca", TransactionState.COMMITTED, false);
+            for (int i = 0; i < 2048; i++) fixture.putDecision(i % 64, "unrelated-" + i, TransactionState.COMMITTED);
+            var params = Map.<String, Object>of("id", "b");
+            var optimized = execute(fixture, "trail-scoped", TRAIL, params);
+            assertEquals(2, optimized.rows().size());
+            assertEquals(0, fixture.transactionScans);
+            assertEquals(2, fixture.transactionPointReads);
+            var legacy = execute(fixture, "trail-global", TRAIL.replace("LET path_conprop", "AND 1 = 1\nLET path_conprop"), params);
+            assertEquals(legacy.columns(), optimized.columns());
+            assertEquals(legacy.rows(), optimized.rows());
+            assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+        }
+    }
+
+    @Test void trailFallbackRestartsWhenANewVersionAppearsOnTheSecondPass() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.watchedAdjacency = EntityCodec.adjacencyPrefix(false, "inv_skr", fixture.target, fixture.graph);
+            fixture.beforeSecondAdjacencyRead = () -> fixture.addVersionedEdge("new-inbound", TransactionState.COMMITTED, false);
+            assertEquals(1, execute(fixture, "trail-race", TRAIL, Map.of("id", "b")).rows().size());
+            assertEquals(3, fixture.adjacencyReads);
+            assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+        }
+    }
+
+    @Test void trailKeepsThePreparingDecisionUntilTheNextQuery() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.watchedAdjacency = EntityCodec.adjacencyPrefix(false, "inv_skr", fixture.target, fixture.graph);
+            fixture.addVersionedEdge("inbound-in-flight", TransactionState.PREPARING, false);
+            fixture.beforeSecondAdjacencyRead = () -> fixture.addVersionedEdge("inbound-in-flight", TransactionState.COMMITTED, false);
+            assertTrue(execute(fixture, "trail-before-commit", TRAIL, Map.of("id", "b")).rows().isEmpty());
+            assertEquals(1, execute(fixture, "trail-after-commit", TRAIL, Map.of("id", "b")).rows().size());
+            assertEquals(0, fixture.transactionScans);
+        }
+    }
+
+    @Test void trailDefersInFlightCompensationToTheExistingReadView() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.addVersionedEdge("inbound-compensation", TransactionState.PREPARING, true);
+            assertEquals(1, execute(fixture, "trail-compensation", TRAIL, Map.of("id", "b")).rows().size());
+            assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+            fixture.addVersionedEdge("inbound-compensation", TransactionState.ABORTED, true);
+            assertTrue(execute(fixture, "trail-compensation-aborted", TRAIL, Map.of("id", "b")).rows().isEmpty());
+            assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+        }
+    }
+
     private QueryResult execute(Fixture fixture, String id, String gql, Map<String, Object> params) {
         return new RemoteQueryEngine(fixture.gateway, temporary, "64MB", "1GB", 1).execute(id, "G", gql, params, () -> false);
     }
@@ -101,7 +163,7 @@ class ScopedRelationshipQueryTest {
         var rows = execute(fixture, id, MATCH, PARAMS).rows();
         assertEquals(1, rows.size());
         var edge = assertInstanceOf(Map.class, rows.getFirst().getFirst());
-        assertEquals(Map.of("name", name), edge.get("properties"));
+        assertEquals(name, assertInstanceOf(Map.class, edge.get("properties")).get("name"));
         assertEquals("b", rows.getFirst().get(1));
     }
 
@@ -110,27 +172,26 @@ class ScopedRelationshipQueryTest {
     private static final class Fixture implements AutoCloseable {
         final GraphDefinition graph = GraphDefinition.newBuilder().setId(7).setName("G").setState("ACTIVE").setPartitions(64)
                 .setSchemaVersion(1).setVertexIdType(IdType.STRING).setVertexIdLength(64).setEdgeIdType(IdType.STRING).setEdgeIdLength(64)
-                .addTypes(TypeDefinition.newBuilder().setName("org").setId(1).setNode(true))
+                .addTypes(TypeDefinition.newBuilder().setName("org").setId(1).setNode(true)
+                        .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true)))
                 .addTypes(TypeDefinition.newBuilder().setName("inv_skr").setId(1)
-                        .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true))).build();
+                        .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true))
+                        .addProperties(PropertyDefinition.newBuilder().setName("conprop").setType("DOUBLE").setNullable(true))).build();
         final Value source = EntityCodec.value("a"), target = EntityCodec.value("b"), edgeId = EntityCodec.value("ab");
-        final ByteString adjacency = EntityCodec.adjacency(true, "inv_skr", source, edgeId, graph);
         final Map<Address, ByteString> values = new LinkedHashMap<>();
         final RpcServer rpc;
         final StorageGateway gateway;
         int transactionScans;
+        int transactionPointReads;
         int adjacencyReads;
+        ByteString watchedAdjacency = EntityCodec.adjacencyPrefix(true, "inv_skr", source, graph);
         Runnable beforeSecondAdjacencyRead = () -> { };
         Runnable afterWritePlan = () -> { };
 
         Fixture() throws IOException, InterruptedException {
             values.put(new Address(0, 0, TransactionEngine.text("catalog/graph/G")), graph.toByteString());
-            for (Value id : List.of(source, target)) {
-                var node = Entity.newBuilder().setNode(true).setType("org").setId(id).setState("ACTIVE").build();
-                var cell = baseline(node.toByteString());
-                values.put(new Address(graph.getId(), EntityCodec.part(true, id, graph), EntityCodec.key(node, graph)), cell);
-                values.put(new Address(graph.getId(), EntityCodec.part(true, id, graph), EntityCodec.directoryKey(id, graph)), cell);
-            }
+            addNode(source);
+            addNode(target);
             rpc = new RpcServer(new InetSocketAddress("127.0.0.1", 0), "scoped", 1024 * 1024, 32, request -> {
                 try { return CompletableFuture.completedFuture(handle(request)); }
                 catch (Exception ex) { return CompletableFuture.failedFuture(ex); }
@@ -141,7 +202,14 @@ class ScopedRelationshipQueryTest {
 
         private Entity edge(String name) {
             return Entity.newBuilder().setType("inv_skr").setId(edgeId).setSource(source).setTarget(target)
-                    .putProperties("name", EntityCodec.value(name)).build();
+                    .putProperties("name", EntityCodec.value(name)).putProperties("conprop", EntityCodec.value(0.8)).build();
+        }
+
+        void addNode(Value id) {
+            var node = Entity.newBuilder().setNode(true).setType("org").setId(id).setState("ACTIVE").putProperties("name", id).build();
+            var cell = baseline(node.toByteString());
+            values.put(new Address(graph.getId(), EntityCodec.part(true, id, graph), EntityCodec.key(node, graph)), cell);
+            values.put(new Address(graph.getId(), EntityCodec.part(true, id, graph), EntityCodec.directoryKey(id, graph)), cell);
         }
 
         void replaceEdgeName(String name) {
@@ -150,16 +218,27 @@ class ScopedRelationshipQueryTest {
         }
 
         void addVersionedEdge(String id, TransactionState state, boolean compensation) {
-            int coordinator = graph.getPartitions() - 1;
+            putVersionedEdge(edge("one"), id, state, compensation);
+        }
+
+        void putDecision(int coordinator, String id, TransactionState state) {
             var plan = TransactionPlan.newBuilder().setTransactionId(id).setCoordinatorPart(coordinator);
             values.put(new Address(graph.getId(), coordinator, TransactionEngine.transactionKey(id)),
                     TransactionRecord.newBuilder().setPlan(plan).setState(state).build().toByteString());
-            Entity edge = edge("one");
+        }
+
+        void putVersionedEdge(Entity edge, String id, TransactionState state, boolean compensation) {
+            int coordinator = graph.getPartitions() - 1;
+            putDecision(coordinator, id, state);
             var version = CellVersion.newBuilder().setTransactionId(id).setCoordinatorPart(coordinator)
                     .setValue(edge.toByteString()).setCompensation(compensation);
             var cell = VersionedCell.newBuilder().addVersions(version).build().toByteString();
-            values.put(new Address(graph.getId(), EntityCodec.part(true, source, graph), adjacency), cell);
-            values.put(new Address(graph.getId(), EntityCodec.part(false, edgeId, graph), EntityCodec.key(edge, graph)), cell);
+            for (boolean out : List.of(true, false)) {
+                Value vertex = out ? edge.getSource() : edge.getTarget();
+                values.put(new Address(graph.getId(), EntityCodec.part(true, vertex, graph),
+                        EntityCodec.adjacency(out, edge.getType(), vertex, edge.getId(), graph)), cell);
+            }
+            values.put(new Address(graph.getId(), EntityCodec.part(false, edge.getId(), graph), EntityCodec.key(edge, graph)), cell);
         }
 
         private synchronized RpcResponse handle(RpcRequest request) throws Exception {
@@ -170,8 +249,7 @@ class ScopedRelationshipQueryTest {
                     var read = ReadKey.parseFrom(request.getBody());
                     if (read.getScan()) {
                         if (read.getKey().equals(TransactionEngine.TX_PREFIX)) transactionScans++;
-                        if (read.getKey().equals(EntityCodec.adjacencyPrefix(true, "inv_skr", source, graph))
-                                && ++adjacencyReads == 2) beforeSecondAdjacencyRead.run();
+                        if (read.getKey().equals(watchedAdjacency) && ++adjacencyReads == 2) beforeSecondAdjacencyRead.run();
                         var page = ScanPage.newBuilder();
                         values.forEach((a, value) -> {
                             if (a.graph() == graphId && a.part() == part && a.key().startsWith(read.getKey()))
@@ -179,9 +257,15 @@ class ScopedRelationshipQueryTest {
                         });
                         yield ok(page.build().toByteString());
                     }
-                    if (read.getKeysCount() == 0) yield ok(stored(values.get(new Address(graphId, part, read.getKey()))).toByteString());
+                    if (read.getKeysCount() == 0) {
+                        if (read.getKey().startsWith(TransactionEngine.TX_PREFIX)) transactionPointReads++;
+                        yield ok(stored(values.get(new Address(graphId, part, read.getKey()))).toByteString());
+                    }
                     var batch = BatchValues.newBuilder();
-                    for (var key : read.getKeysList()) batch.addValues(stored(values.get(new Address(graphId, part, key))));
+                    for (var key : read.getKeysList()) {
+                        if (key.startsWith(TransactionEngine.TX_PREFIX)) transactionPointReads++;
+                        batch.addValues(stored(values.get(new Address(graphId, part, key))));
+                    }
                     yield ok(batch.build().toByteString());
                 }
                 case "kv.write" -> {

@@ -405,6 +405,12 @@ public final class TransactionEngine {
 
         public boolean isScoped() { return scoped; }
 
+        public synchronized int scopedDecisionCount() { return decisions.size(); }
+
+        public synchronized long scopedDecisionBytes() {
+            return decisions.keySet().stream().mapToLong(id -> id.length() * 2L + 96).sum();
+        }
+
         synchronized void prefetch(List<ByteString> cells) {
             if (!scoped || scopedFrozen) return;
             var missing = new LinkedHashMap<String, Integer>();

@@ -82,6 +82,24 @@ class ComputeGqlStandardTest {
             ok(pruned);
             assertTrue(pruned.path("rows").isEmpty(), pruned.toString());
 
+            var trailMetrics = query(token, "", "").put("op", "ops.metrics");
+            var beforeTrail = call(writer, reader, trailMetrics).path("transactionReadPaths");
+            String localTrail = """
+                    MATCH p = TRAIL (start:公司)<-[e:持股]-{0,7}(shareholder:公司)
+                    WHERE id(start) = 'b' AND e[0].比例 > 0.1 AND (e[1] IS NULL OR e[1].比例 > 0.2)
+                    LET path_conprop = REDUCE(acc = 1, rel IN relationships(p) | acc * rel.比例)
+                    RETURN properties(start) AS start_node, properties(shareholder) AS end_node,
+                    collect_list(nodes(p)) AS node_list, collect_list(relationships(p)) AS path_list,
+                    sum(path_conprop) AS total_conprop GROUP BY start_node, end_node FILTER total_conprop >= 0.5 SKIP 0 LIMIT 10
+                    """;
+            var trailResult = call(writer, reader, query(token, "企业", localTrail));
+            ok(trailResult);
+            assertEquals(1, trailResult.path("rows").size());
+            assertEquals(0.6, trailResult.path("rows").get(0).get(4).asDouble(), 1e-9);
+            var afterTrail = call(writer, reader, trailMetrics).path("transactionReadPaths");
+            assertEquals(beforeTrail.path("scopedTrails").asLong() + 1, afterTrail.path("scopedTrails").asLong());
+            assertEquals(beforeTrail.path("fullViewScanPages").asLong(), afterTrail.path("fullViewScanPages").asLong());
+
             ObjectNode update = query(token, "企业", "MATCH (a:公司 {id: 'a'}) SET a.注册资本 = 100.0 REMOVE a.备注 RETURN a.注册资本 AS 资本, a.备注 AS 备注");
             JsonNode updated = call(writer, reader, update);
             ok(updated);

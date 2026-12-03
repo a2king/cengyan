@@ -75,6 +75,16 @@ public final class StorageGateway implements AutoCloseable {
         CURRENT.set(new RequestBudget(memory, canceled, deadline, lease));
         return () -> { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); };
     }
+
+    /** Bound temporary discovery reads while preserving the request's deadline, cancellation and schema lease. */
+    public static <T> T readProbe(long memory, java.util.function.Supplier<T> read) {
+        RequestBudget parent = CURRENT.get();
+        if (parent == null) return read.get();
+        long allowance = Math.min(memory, Math.max(0, parent.memory - parent.charged.get()) / 4);
+        CURRENT.set(new RequestBudget(allowance, parent.canceled, parent.deadline, parent.lease));
+        try { return read.get(); }
+        finally { CURRENT.set(parent); }
+    }
     private RequestContext.Builder context(long graph, int part, String requestId, long remainingMs) {
         var context = RequestContext.newBuilder().setClusterId(cluster).setGraphId(graph).setPartId(part)
                 .setRequestId(requestId).setControllerEpoch(controllerEpoch()).setRemainingTimeoutMs(remainingMs);
