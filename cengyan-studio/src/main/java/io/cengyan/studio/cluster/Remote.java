@@ -222,6 +222,18 @@ final class Remote {
         shell.run("mkdir -p " + quote(dir + "/tmp") + " " + quote(node.dataDir()) + "; chmod 700 " + quote(dir), SHORT);
         shell.write(propertiesFile(node), rendered.properties(), "600");
         shell.write(dir + "/node.env", rendered.environment(), "600");
+        if (node.role() == ClusterState.Role.STORAGE) {
+            shell.write(dir + "/record-storage-stop.sh", """
+                    #!/bin/sh
+                    set -eu
+                    umask 077
+                    out=%s
+                    tmp=$(mktemp "${out}.XXXXXX")
+                    trap 'rm -f -- "$tmp"' EXIT
+                    printf '%%s %%s %%s %%s\n' "${INVOCATION_ID:-}" "${SERVICE_RESULT:-}" "${EXIT_CODE:-}" "${EXIT_STATUS:-}" > "$tmp"
+                    mv -f -- "$tmp" "$out"
+                    """.formatted(quote(dir + "/storage-stop.result")), "700");
+        }
         shell.write(unitFile(node.id()), rendered.unit(), "644");
         shell.run("systemctl daemon-reload", SHORT);
     }
@@ -232,6 +244,21 @@ final class Remote {
 
     static void restart(RemoteShell shell, String nodeId) throws IOException {
         shell.run("systemctl restart " + unit(nodeId), Duration.ofMinutes(3));
+    }
+
+    static String restartStorage(RemoteShell shell, String nodeId) throws IOException {
+        String previous = "";
+        try { previous = shell.exec("systemctl show " + unit(nodeId) + " -p InvocationID --value", SHORT).stdout().strip(); }
+        catch (IOException ignored) { }
+        restart(shell, nodeId);
+        if (!previous.matches("[0-9a-f]{32}")) return "";
+        try {
+            var outcome = shell.exec("cat " + quote(nodeDir(nodeId) + "/storage-stop.result"), SHORT);
+            String[] fields = outcome.stdout().strip().split(" ", -1);
+            if (outcome.ok() && fields.length == 4 && previous.equals(fields[0]))
+                return fields[1] + " " + fields[2] + " " + fields[3];
+        } catch (IOException ignored) { }
+        return "";
     }
 
     static boolean active(RemoteShell shell, String nodeId) throws IOException {

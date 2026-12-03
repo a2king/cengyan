@@ -144,7 +144,7 @@ public record StorageConfig(String clusterId, String nodeId, InetSocketAddress r
         if (dataMode.equals("rebuild") || dataMode.equals("replicated")) throw new IOException("rebuild 数据模式已移除。请改为 data_storage_mode=raft，清空数据目录后重新建图导入");
         if (!dataMode.equals("raft")) throw new IllegalArgumentException("data_storage_mode 必须为 raft");
         operations.setProperty("data_storage_mode", dataMode);
-        for (String key : List.of("replica_recovery_timeout_ms", "background_interval_ms", "background_bytes_per_second",
+        for (String key : List.of("replica_recovery_timeout_ms", "background_interval_ms", "background_bytes_per_second", "async_snapshot_seal",
                 "dropped_graph_delete_bytes_per_second",
                 "idempotency_window_ms", "version_retention_ms", "version_read_protection_ms", "zone", "rack")) {
             if (p.containsKey(key)) operations.setProperty(key, p.getProperty(key));

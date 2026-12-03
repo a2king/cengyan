@@ -17,7 +17,12 @@ public record StudioConfig(
         int computePort,
         String computeUser,
         String computePassword,
-        String home) {
+        String home, int storageRecoveryTimeoutSeconds) {
+    public StudioConfig(int port, String host, String dbHost, int dbPort, int graphMaxNodes, int tableMaxNodes,
+                        String computeHost, int computePort, String computeUser, String computePassword, String home) {
+        this(port, host, dbHost, dbPort, graphMaxNodes, tableMaxNodes, computeHost, computePort,
+                computeUser, computePassword, home, 1800);
+    }
     /** 保留原有构造方式，测试和嵌入式调用默认只监听本机，不启用集群管理。 */
     public StudioConfig(int port, String dbHost, int dbPort) {
         this(port, "127.0.0.1", dbHost, dbPort, 2000, 2000, "", 0, "", "", "");
@@ -57,6 +62,7 @@ public record StudioConfig(
             throw new IllegalArgumentException("Compute 运维连接配置无效");
         }
         if (home == null) home = "";
+        if (storageRecoveryTimeoutSeconds < 1) throw new IllegalArgumentException("Storage 恢复超时必须为正数");
     }
 
     public static StudioConfig defaults() {
@@ -75,6 +81,7 @@ public record StudioConfig(
         String computeUser = "";
         String computePassword = "";
         String home = "";
+        int storageRecoveryTimeoutSeconds = 1800;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--port" -> port = Integer.parseInt(args[++i]);
@@ -88,10 +95,11 @@ public record StudioConfig(
                 case "--compute-user" -> computeUser = args[++i];
                 case "--compute-password" -> computePassword = args[++i];
                 case "--home" -> home = args[++i];
+                case "--storage-recovery-timeout-seconds" -> storageRecoveryTimeoutSeconds = Integer.parseInt(args[++i]);
                 default -> throw new IllegalArgumentException("无法识别的参数 " + args[i]);
             }
         }
         return new StudioConfig(port, listenHost, host, dbPort, graphMaxNodes, tableMaxNodes,
-                computeHost, computePort, computeUser, computePassword, home);
+                computeHost, computePort, computeUser, computePassword, home, storageRecoveryTimeoutSeconds);
     }
 }

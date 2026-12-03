@@ -28,6 +28,8 @@
      "description": "生成快照后保留的旧日志条数，供落后的节点追赶。单副本测试可以调小"},
     {"key": "raft_snapshot_retained", "label": "保留快照个数", "type": "int", "default": "1", "min": 1, "max": 20,
      "description": "发给落后副本的硬链接快照保留个数。本机重启直接打开工作库，不靠多份快照恢复"},
+    {"key": "async_snapshot_seal", "label": "数据分片后台快照校验", "type": "boolean", "default": "false",
+     "description": "设为 true 后，数据分片自动快照在后台校验，每节点一次。校验完成后才发布并允许裁剪日志。修改后重启 Storage"},
     {"key": "replica_recovery_timeout_ms", "label": "副本恢复超时（毫秒）", "type": "int", "default": "1800000", "min": 10000, "max": 86400000,
      "description": "副本迁移或修复任务的最长等待时间"},
     {"key": "background_interval_ms", "label": "后台任务间隔（毫秒）", "type": "int", "default": "10000", "min": 500, "max": 600000,

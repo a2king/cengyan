@@ -23,6 +23,10 @@ public final class DistributedGraph {
                 .orElseThrow(() -> new ClusterException("GRAPH_NOT_FOUND", "图不存在"));
         return transactions.new QueryScope(graph, definition.getPartitions());
     }
+    /** Only for reads of one typed entity. Multiple cells must share a frozen transaction view. */
+    public TransactionEngine.QueryScope singleEntityReadScope(GraphDefinition graph) {
+        return transactions.new QueryScope(graph.getId());
+    }
     public BulkResult replayWrite(String requestId, String graphName, Duration timeout) {
         GraphDefinition target = catalog.graph(graphName);
         ByteString encoded = storage.get(ticketGraph(target), ticketPart(target, requestId), TransactionEngine.text("requests/" + requestId));

@@ -144,6 +144,7 @@ final class Fakes {
         volatile int lost;
         volatile int lostAfterRestart = -1;
         volatile int replicas = 1;
+        volatile java.util.function.Consumer<String> verifyRestart = id -> { };
 
         /** 模拟 Storage 重启：新 bootId，比对完成后重新封存。 */
         void restarted(String nodeId) {
@@ -172,7 +173,17 @@ final class Fakes {
             return maintenance;
         }
         @Override void exitMaintenance(ClusterState state) { calls.add("exit"); maintenance = ""; sealedBoot.clear(); }
-        @Override void flushStorage(ClusterState state, ClusterState.NodeSpec node) { calls.add("flush " + node.id()); }
+        @Override boolean flushStorage(ClusterState state, ClusterState.NodeSpec node, String maintenanceId) {
+            assert maintenance.equals(maintenanceId);
+            calls.add("flush " + node.id());
+            return true;
+        }
+        @Override ObjectNode storageRestartFloor(ClusterState state, ClusterState.NodeSpec node) {
+            return ClusterStore.JSON.createObjectNode();
+        }
+        @Override void checkStorageRestart(ClusterState state, ClusterState.NodeSpec node, String floor) {
+            verifyRestart.accept(node.id());
+        }
         @Override boolean transferLeader(ClusterState state, String nodeId) { calls.add("transfer " + nodeId); return false; }
 
         @Override JsonNode maintenanceStatus(ClusterState state) {
