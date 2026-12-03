@@ -95,6 +95,7 @@ public final class ConfigRenderer {
                 + "[Service]\nType=simple\nUMask=0077\nEnvironmentFile=" + dir + "/node.env\nWorkingDirectory=" + dir + "\n"
                 + "ExecStart=" + Remote.JDK + "/bin/java $JAVA_OPTS -Djava.net.preferIPv4Stack=true -Dlogback.configurationFile=" + release + "/logback.xml -Djava.io.tmpdir=" + dir + "/tmp"
                 + " -jar " + release + "/cengyan-" + role + ".jar " + Remote.propertiesFile(node) + "\n"
+                + (node.role() == Role.STORAGE ? "ExecStopPost=-/bin/sh " + dir + "/record-storage-stop.sh\n" : "")
                 + "Restart=on-failure\nRestartSec=10\nTimeoutStopSec=120\nLimitNOFILE=1048576\n\n[Install]\nWantedBy=multi-user.target\n";
     }
 

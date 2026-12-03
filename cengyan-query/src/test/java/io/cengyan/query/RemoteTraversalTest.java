@@ -20,6 +20,7 @@ import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -36,7 +37,7 @@ class RemoteTraversalTest {
     static final class Graph implements RemoteQueryEngine.Reads {
         final Map<Value, Entity> nodes = new LinkedHashMap<>();
         final List<Entity> edges = new ArrayList<>();
-        final Map<String, Integer> neighborReads = new HashMap<>();
+        final Map<String, Integer> neighborReads = new ConcurrentHashMap<>();
         final Set<Value> readVertices = new HashSet<>();
         int nodeReads;
 

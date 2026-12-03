@@ -41,6 +41,7 @@ public final class ComputeServer implements AutoCloseable {
     private static final String BIND_HOST = "0.0.0.0";
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Logger log = LoggerFactory.getLogger(ComputeServer.class);
+    private static final long SLOW_REQUEST_MS = 500;
     private final ComputeConfig config;
     private final StorageGateway storage;
     private final DistributedCatalog catalog;
@@ -301,10 +302,6 @@ public final class ComputeServer implements AutoCloseable {
                     String id = request.path("requestId").asText(UUID.randomUUID().toString());
                     if (!id.matches("[A-Za-z0-9_-]{1,120}")) throw new ClusterException("INVALID_ARGUMENT", "requestId 格式无效");
                      request.put("requestId", id);
-                     String queryText = request.path("query").asText("");
-                     log.info("请求开始 requestId={} op={} graph={} write={} timeoutMs={} query={}", id, op,
-                             request.path("graph").asText(""), write, Math.max(1, TimeUnit.NANOSECONDS.toMillis(ingressDeadline - System.nanoTime())),
-                             queryText.length() > 8192 ? queryText.substring(0, 8192) + "...(truncated)" : queryText);
                     String leading = request.path("query").asText().stripLeading().toUpperCase(Locale.ROOT);
                     if (leading.startsWith("USE") || leading.startsWith("SESSION")) {
                         var statements = Gql.parseAll(request.path("query").asText());
@@ -342,8 +339,19 @@ public final class ComputeServer implements AutoCloseable {
                      response.whenComplete((done, failure) -> {
                          if (response.isCancelled()) queue.cancel(ticket);
                          String code = failure == null && done != null ? done.path("code").asText("") : "EXCEPTION";
-                         log.info("请求结束 requestId={} op={} code={} elapsedMs={}", id, op, code,
-                                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - receivedAt));
+                         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - receivedAt);
+                         if (!code.equals("OK") || elapsedMs >= SLOW_REQUEST_MS || log.isDebugEnabled()) {
+                             String query = request.path("query").asText("");
+                             String preview = query.substring(0, Math.min(query.length(), 512))
+                                     .replace('\r', ' ').replace('\n', ' ');
+                             if (!code.equals("OK") || elapsedMs >= SLOW_REQUEST_MS) {
+                                 log.info("请求结束 requestId={} op={} graph={} write={} code={} elapsedMs={} query={}",
+                                         id, op, request.path("graph").asText(""), write, code, elapsedMs, preview);
+                             } else {
+                                 log.debug("请求结束 requestId={} op={} graph={} write={} code={} elapsedMs={} query={}",
+                                         id, op, request.path("graph").asText(""), write, code, elapsedMs, preview);
+                             }
+                         }
                      });
                  } catch (Throwable ex) {
                      log.warn("请求入口失败 op={} requestId={} message={}", original.path("op").asText(""),
@@ -812,6 +820,7 @@ public final class ComputeServer implements AutoCloseable {
         result.put("clientFailedTotal", clientFailed.get());
         result.put("clientBytesInTotal", clientBytesIn.get());
         result.put("clientBytesOutTotal", clientBytesOut.get());
+        result.set("transactionReadPaths", JSON.valueToTree(RemoteQueryEngine.transactionReadPaths()));
         var memory = ManagementFactory.getMemoryMXBean();
         var threads = ManagementFactory.getThreadMXBean();
         result.put("heapUsedBytes", memory.getHeapMemoryUsage().getUsed());

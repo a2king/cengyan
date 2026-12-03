@@ -23,6 +23,13 @@ public final class DistributedGraph {
                 .orElseThrow(() -> new ClusterException("GRAPH_NOT_FOUND", "图不存在"));
         return transactions.new QueryScope(graph, definition.getPartitions());
     }
+    /** Only for reads of one typed entity. Multiple cells must share a frozen transaction view. */
+    public TransactionEngine.QueryScope singleEntityReadScope(GraphDefinition graph) {
+        return transactions.new QueryScope(graph.getId());
+    }
+    public TransactionEngine.QueryScope scopedRead(GraphDefinition graph) {
+        return transactions.new QueryScope(graph.getId(), true);
+    }
     public BulkResult replayWrite(String requestId, String graphName, Duration timeout) {
         GraphDefinition target = catalog.graph(graphName);
         ByteString encoded = storage.get(ticketGraph(target), ticketPart(target, requestId), TransactionEngine.text("requests/" + requestId));
@@ -109,6 +116,7 @@ public final class DistributedGraph {
             reads.add(() -> {
                 List<ByteString> keys = partitionIds.stream().map(keyOf).toList();
                 List<ByteString> values = storage.getMany(graph.getId(), part, keys);
+                scope.prefetch(values);
                 Map<Value, Entity> result = new LinkedHashMap<>();
                 for (int i = 0; i < values.size(); i++) {
                     ByteString visible = scope.value(values.get(i));
@@ -254,20 +262,34 @@ public final class DistributedGraph {
             ByteString prefix = EntityCodec.adjacencyPrefix(out, type, vertex, graph);
             ByteString after = ByteString.EMPTY;
             String cursor = "";
-            do {
-                ScanPage page = storage.scan(graph.getId(), part, prefix, after, 256, cursor);
-                List<Value> edgeIds = new ArrayList<>();
-                for (var entry : page.getEntriesList()) {
-                    ByteString visible = scope.value(entry.getValue());
-                    if (visible != null) edgeIds.add(EntityCodec.entity(visible).getId());
-                }
-                result.addAll(read(graph, false, edgeIds, id -> EntityCodec.key(false, type, id, graph), scope).values());
-                if (!page.getMore()) break;
-                after = page.getLastKey();
-                cursor = page.getCursorId();
-            } while (true);
+            try {
+                do {
+                    ScanPage page = storage.scan(graph.getId(), part, prefix, after, 256, cursor);
+                    cursor = page.getMore() ? page.getCursorId() : "";
+                    if (scope.isScoped()) scope.prefetch(page.getEntriesList().stream().map(KeyValue::getValue).toList());
+                    List<Value> edgeIds = new ArrayList<>();
+                    for (var entry : page.getEntriesList()) {
+                        ByteString visible = scope.value(entry.getValue());
+                        if (visible != null) edgeIds.add(EntityCodec.entity(visible).getId());
+                    }
+                    result.addAll(read(graph, false, edgeIds, id -> EntityCodec.key(false, type, id, graph), scope).values());
+                    if (!page.getMore()) break;
+                    after = page.getLastKey();
+                } while (true);
+            } finally {
+                if (!cursor.isEmpty()) storage.closeCursor(graph.getId(), part, cursor);
+            }
         }
         return result;
+    }
+
+    /** 点查指定出边，仍要求对应的邻接记录和边实体在同一读视图中可见。 */
+    public Entity outgoingEdge(GraphDefinition graph, Value vertex, String type, Value id, TransactionEngine.QueryScope scope) {
+        if (EntityCodec.type(graph, false, type) == null) return null;
+        int part = EntityCodec.part(true, vertex, graph);
+        ByteString key = EntityCodec.adjacency(true, type, vertex, id, graph);
+        if (scope.value(storage.get(graph.getId(), part, key)) == null) return null;
+        return get(graph, false, type, id, scope);
     }
 
     /** 按顶点批量读取邻接边，结果按输入顶点顺序返回。 */
@@ -852,17 +874,39 @@ public final class DistributedGraph {
     }
     /** 边的 ID 只在边类型内唯一，删除时必须给出边类型。 */
     public void deleteEdge(String requestId, GraphDefinition graph, String type, Value edgeId, Duration timeout) {
+        deleteEdge(requestId, graph, type, edgeId, timeout, null);
+    }
+
+    /** 执行定向 GQL DELETE 的持久化计划，保护 MATCH 读取的边版本。 */
+    public void deleteEdge(String requestId, GraphDefinition graph, Entity expected, Duration timeout) {
+        deleteEdge(requestId, graph, expected.getType(), expected.getId(), timeout, expected);
+    }
+
+    private void deleteEdge(String requestId, GraphDefinition graph, String type, Value edgeId, Duration timeout, Entity expected) {
         ByteString ticket = storage.get(ticketGraph(graph), ticketPart(graph, requestId), TransactionEngine.text("requests/" + requestId));
         if (ticket != null) {
             try {
                 if (replayTicket(graph, RequestTicket.parseFrom(ticket), requestId, timeout) != null) return;
             } catch (com.google.protobuf.InvalidProtocolBufferException ex) { throw new ClusterException("CORRUPT_DATA", "重试票据损坏", ex); }
         }
-        var scope = readScope(graph.getId());
-        Entity edge = get(graph, false, type, edgeId, scope);
-        if (edge == null) return;
+        int part = EntityCodec.part(false, edgeId, graph);
+        Entity edge;
+        Map<Located, ByteString> cells = null;
+        if (expected == null) {
+            edge = get(graph, false, type, edgeId, readScope(graph.getId()));
+            if (edge == null) return;
+        } else {
+            ByteString key = EntityCodec.key(expected, graph);
+            ByteString encoded = storage.get(graph.getId(), part, key);
+            ByteString visible = singleEntityReadScope(graph).value(encoded);
+            if (visible == null || !expected.equals(EntityCodec.entity(visible)))
+                throw new ClusterException("WRITE_CONFLICT", "GQL 读取的边在删除前已改变");
+            edge = expected;
+            cells = new HashMap<>();
+            cells.put(new Located(part, key), encoded);
+        }
         Map<Located, ConditionalMutation> changes = new LinkedHashMap<>();
-        add(graph, EntityCodec.part(false, edgeId, graph), EntityCodec.key(edge, graph), ByteString.EMPTY, true, changes);
+        add(graph, part, EntityCodec.key(edge, graph), ByteString.EMPTY, true, changes, cells);
         add(graph, EntityCodec.part(true, edge.getSource(), graph), EntityCodec.adjacency(true, type, edge.getSource(), edgeId, graph), ByteString.EMPTY, true, changes);
         add(graph, EntityCodec.part(true, edge.getTarget(), graph), EntityCodec.adjacency(false, type, edge.getTarget(), edgeId, graph), ByteString.EMPTY, true, changes);
         for (IndexDefinition index : graph.getIndexesList()) if (!index.getPending() && !index.getNode() && index.getTypeName().equals(edge.getType())) {

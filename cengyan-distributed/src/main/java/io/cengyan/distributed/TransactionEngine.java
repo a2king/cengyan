@@ -17,6 +17,7 @@ public final class TransactionEngine {
     public static final int MIN_PLAN_MAX_BYTES = 1024 * 1024;
     public static final int MAX_PLAN_MAX_BYTES = 64 * 1024 * 1024;
     private static volatile int planMaxBytes = DEFAULT_PLAN_MAX_BYTES;
+    private static final java.util.concurrent.atomic.LongAdder FULL_VIEW_SCAN_PAGES = new java.util.concurrent.atomic.LongAdder();
     public static final ByteString TX_PREFIX = text("__tx/");
     /** 已结束事务的完整计划。键不在 {@link #TX_PREFIX} 下，扫描协调记录时不会读到它。 */
     public static final ByteString TX_PLAN_PREFIX = text("__txplan/");
@@ -79,6 +80,7 @@ public final class TransactionEngine {
         planMaxBytes = bytes;
     }
     public static int planMaxBytes() { return planMaxBytes; }
+    public static long fullViewScanPages() { return FULL_VIEW_SCAN_PAGES.sum(); }
     public static ByteString transactionKey(String id) { return text("__tx/" + id); }
     public static ByteString transactionPlanKey(String id) { return text("__txplan/" + id); }
     public static ByteString transactionGcKey(String id) { return text("__txgc/" + id); }
@@ -356,24 +358,33 @@ public final class TransactionEngine {
         return parseRecord(value);
     }
 
+    /** A scoped MATCH must restart with the full read view before it may return or plan a write. */
+    public static final class ScopedReadChanged extends RuntimeException {
+        private ScopedReadChanged() { super(null, null, false, false); }
+    }
+
     /** QueryScope 在整条查询中共享，禁止同一事务在不同分片被解释为不同状态。 */
     public final class QueryScope {
         private final long graph;
         private final Map<String, TransactionState> decisions = new HashMap<>();
         private final boolean frozen;
-        public QueryScope(long graph) { this.graph = graph; this.frozen = false; }
+        private final boolean scoped;
+        private boolean scopedFrozen;
+        public QueryScope(long graph) { this(graph, false); }
+        QueryScope(long graph, boolean scoped) { this.graph = graph; this.scoped = scoped; this.frozen = false; }
         /**
          * 所有数据读取前先收集协调决定，之后不再把新提交事务纳入本次读视图。
          * COMMIT 前所有参与分片已持久化 PREPARE，因此在此后读取不会出现某侧没有准备版本。
          * 未收集到的事务统一视为不可见；不是每个分片各自临时查询决定。
          */
         public QueryScope(long graph, int partitions) {
-            this.graph = graph; this.frozen = true;
+            this.graph = graph; this.frozen = true; this.scoped = false;
             for (int part = 0; part < partitions; part++) {
                 ByteString after = ByteString.EMPTY;
                 String cursor = "";
                 do {
                     ScanPage page = storage.scan(graph, part, TX_PREFIX, after, 256, cursor, true);
+                    FULL_VIEW_SCAN_PAGES.increment();
                     for (var entry : page.getEntriesList()) {
                         TransactionRecord record = parseRecord(entry.getValue());
                         // 墓碑也保留其决定；summary 不携带完整计划，不能用参与者数量判断墓碑。
@@ -386,16 +397,66 @@ public final class TransactionEngine {
                 } while (true);
             }
         }
+
+        public synchronized void freezeScopedDecisions() {
+            if (!scoped) throw new IllegalStateException("只有定向读视图可以冻结已读取的事务决定");
+            scopedFrozen = true;
+        }
+
+        public boolean isScoped() { return scoped; }
+
+        public synchronized int scopedDecisionCount() { return decisions.size(); }
+
+        public synchronized long scopedDecisionBytes() {
+            return decisions.keySet().stream().mapToLong(id -> id.length() * 2L + 96).sum();
+        }
+
+        synchronized void prefetch(List<ByteString> cells) {
+            if (!scoped || scopedFrozen) return;
+            var missing = new LinkedHashMap<String, Integer>();
+            for (ByteString cell : cells) {
+                if (cell == null) continue;
+                var versions = parseCell(cell).getVersionsList();
+                for (int i = versions.size() - 1; i >= 0; i--) {
+                    var version = versions.get(i);
+                    if (version.getBaseline()) break;
+                    String id = version.getTransactionId();
+                    if (decisions.get(id) == TransactionState.COMMITTED) break;
+                    if (!decisions.containsKey(id)) missing.putIfAbsent(id, version.getCoordinatorPart());
+                }
+            }
+            var partitions = new LinkedHashMap<Integer, List<String>>();
+            missing.forEach((id, part) -> partitions.computeIfAbsent(part, ignored -> new ArrayList<>()).add(id));
+            for (var entry : partitions.entrySet()) {
+                var ids = entry.getValue();
+                var records = storage.getMany(graph, entry.getKey(), ids.stream().map(TransactionEngine::transactionKey).toList());
+                for (int i = 0; i < ids.size(); i++) decisions.put(ids.get(i), scopedDecision(ids.get(i), records.get(i)));
+            }
+        }
+
+        private TransactionState scopedDecision(String id, ByteString value) {
+            if (value == null) throw new ScopedReadChanged();
+            var state = parseRecord(value).getState();
+            if (state != TransactionState.COMMITTED && state != TransactionState.ABORTED && state != TransactionState.PREPARING)
+                throw new ScopedReadChanged();
+            StorageGateway.charge(id.length() * 2L + 96);
+            return state;
+        }
+
         public synchronized ByteString value(ByteString encoded) {
             if (encoded == null) return null;
             List<CellVersion> versions = parseCell(encoded).getVersionsList();
             for (int i = versions.size() - 1; i >= 0; i--) {
                 CellVersion version = versions.get(i);
                 if (version.getBaseline()) return version.getDeleted() ? null : version.getValue();
-                TransactionState state = decisions.computeIfAbsent(version.getTransactionId(), id -> frozen ? TransactionState.PREPARING
-                        : record(graph, version.getCoordinatorPart(), id).getState());
+                TransactionState state = decisions.computeIfAbsent(version.getTransactionId(), id -> {
+                    if (scopedFrozen) throw new ScopedReadChanged();
+                    if (scoped) return scopedDecision(id, storage.get(graph, version.getCoordinatorPart(), transactionKey(id)));
+                    return frozen ? TransactionState.PREPARING : record(graph, version.getCoordinatorPart(), id).getState();
+                });
                 // 普通边补偿允许准备中的已写版本可见，原子批次则仍只接受 COMMITTED。
                 if (version.getCompensation() && state == TransactionState.PREPARING) {
+                    if (scoped) throw new ScopedReadChanged();
                     TransactionState actual = record(graph, version.getCoordinatorPart(), version.getTransactionId()).getState();
                     if (actual == TransactionState.ABORTED) continue;
                     return version.getDeleted() ? null : version.getValue();

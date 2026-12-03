@@ -301,13 +301,26 @@ final class ClusterPlans {
                 }));
                 steps.add(step(id + "：重启", c -> {
                     c.await("本节点封存完成", JOIN_TIMEOUT, () -> sealed(id));
-                    m.ops.flushStorage(m.state(), node(id));
-                    c.log("已将内存表刷入本地数据库");
-                    c.remember("boot." + id, bootId(id));
-                    try (RemoteShell shell = m.shell(node(id).serverId())) { Remote.restart(shell, id); }
+                    String boot = bootId(id);
+                    String previousBoot = c.param("boot." + id);
+                    if (!previousBoot.isEmpty() && !previousBoot.equals(boot)) {
+                        c.log("检测到本步骤已启动过新进程，继续检查分片恢复");
+                        return;
+                    }
+                    c.remember("floor." + id, m.ops.storageRestartFloor(m.state(), node(id)).toString());
+                    c.remember("boot." + id, boot);
+                    boolean planned = m.ops.flushStorage(m.state(), node(id), c.param("maintenance"));
+                    c.log(planned ? "已刷盘，旧进程已准备计划内停机" : "已刷盘，旧进程使用兼容停机流程");
+                    try (RemoteShell shell = m.shell(node(id).serverId())) {
+                        String stopped = Remote.restartStorage(shell, id);
+                        if (stopped.isEmpty()) c.log("无法读取旧进程的退出结果，继续检查新进程恢复");
+                        else if (stopped.startsWith("timeout ") || stopped.endsWith(" KILL"))
+                            c.log("旧进程被强制结束，新进程按异常路径恢复（" + stopped + "）");
+                        else c.log("旧进程退出结果：" + stopped);
+                    }
                 }));
                 steps.add(step(id + "：等待恢复", c -> {
-                    c.await("节点恢复", JOIN_TIMEOUT, () -> storageRecovered(c, id));
+                    c.await("节点恢复", m.storageRecoveryTimeout, () -> storageRecovered(c, id));
                     markDeployed(c, id);
                 }));
             }
@@ -410,7 +423,16 @@ final class ClusterPlans {
         int before = c.param("lostBefore").isEmpty() ? 0 : Integer.parseInt(c.param("lostBefore"));
         if (lost > before) throw new TaskRunner.Fail("有 " + (lost - before) + " 个分片在重启后丢失（所有副本都未通过比对）。滚动重启已暂停，请检查节点日志");
         JsonNode n = statusNode(status, id);
-        if (n == null || !n.path("reachable").asBoolean()) throw new ClusterError("PROGRESS", "节点尚未启动");
+        if (n == null || !n.path("reachable").asBoolean()) {
+            String detail = "Storage RPC 未就绪";
+            try (RemoteShell shell = m.shell(node(id).serverId())) {
+                var service = Remote.serviceState(shell, id);
+                if (service.failed()) throw new TaskRunner.Fail("Storage 服务启动失败，请检查 " + id + " 的 systemd 日志");
+                if (service.active().equals("active")) detail = "进程已启动，Storage RPC 未就绪";
+                else if (!service.active().isEmpty()) detail = "Storage 服务状态 " + service.active() + "/" + service.sub();
+            } catch (IOException ignored) { }
+            throw new ClusterError("PROGRESS", detail);
+        }
         if (n.path("bootId").asText().equals(c.param("boot." + id))) throw new ClusterError("PROGRESS", "节点尚未重启");
         if (!n.path("resumed").asBoolean()) throw new ClusterError("PROGRESS", "正在打开本地数据库并重放日志");
         int untrusted = n.path("untrustedReplicas").asInt();
@@ -419,6 +441,12 @@ final class ClusterPlans {
         JsonNode parts = status.path("partitions");
         if (parts.path("writing").asInt() > 0 || parts.path("frozen").asInt() > 0) throw new ClusterError("PROGRESS", "分片同步中");
         if (status.path("metadataLeader").asText().isEmpty()) throw new ClusterError("PROGRESS", "Metadata 尚未选出 Leader");
+        String floor = c.param("floor." + id);
+        if (floor.isEmpty()) {
+            floor = m.ops.storageRestartFloor(m.state(), node(id)).toString();
+            c.remember("floor." + id, floor);
+        }
+        m.ops.checkStorageRestart(m.state(), node(id), floor);
         return true;
     }
 

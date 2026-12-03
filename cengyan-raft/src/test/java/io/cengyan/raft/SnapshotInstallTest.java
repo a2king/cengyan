@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import java.net.ServerSocket;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
@@ -16,6 +17,146 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SnapshotInstallTest {
     @TempDir Path home;
+
+    @Test @Timeout(45)
+    void 正常重启复用已封存快照且强杀路径仍补校验和() throws Exception {
+        int port;
+        try (var socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
+        String cluster = "planned-restart";
+        String invocation = "0123456789abcdef0123456789abcdef";
+        var peer = RaftPeer.newBuilder().setId("s1").setAddress("127.0.0.1:" + port).build();
+        var metadata = RaftGroup.valueOf(GroupIds.metadata(cluster), peer);
+        var id = GroupIds.data(cluster, 1, 0);
+        var group = RaftGroup.valueOf(id, peer);
+        var settings = new RaftSettings(1024 * 1024, 1000, 0, 1);
+        Path root = home.resolve("planned");
+        Path sm = root.resolve("raft").resolve(id.getUuid().toString()).resolve("sm");
+        Path receipt = root.resolve("planned-restart.properties");
+        ByteString key = ByteString.copyFromUtf8("test");
+        long sealed;
+        Path legacy;
+        var before = new RaftNode(cluster, "s1", "127.0.0.1", port, root, metadata, settings);
+        boolean stopping = false;
+        try {
+            before.addGroup(group);
+            var machine = (RocksStateMachine) before.server().getDivision(id).getStateMachine();
+            try (var client = before.client(group)) {
+                write(client, key, "before");
+                sealed = machine.takeSnapshot();
+                assertTrue(sealed > 0);
+                write(client, key, "after");
+            }
+            var applied = before.flushForPlannedRestart();
+            assertTrue(applied.get(id).getIndex() > sealed);
+            var position = applied.get(id);
+            legacy = Files.createDirectory(sm.resolve(CheckpointStorage.name(position.getTerm(), position.getIndex())));
+            Files.writeString(legacy.resolve("CURRENT"), "legacy-checkpoint\n");
+            stopping = true;
+            before.closePlanned("maintenance", "boot", invocation, applied);
+        } finally { if (!stopping) before.close(); }
+        assertTrue(Files.isRegularFile(receipt), "所有分片刷盘并关库后应写出重启凭证");
+        byte[] writtenReceipt = Files.readAllBytes(receipt);
+
+        try (var restarted = new RaftNode(cluster, "s1", "127.0.0.1", port, root, metadata, settings,
+                false, "127.0.0.1", invocation); var client = restarted.client(group)) {
+            var machine = (RocksStateMachine) restarted.server().getDivision(id).getStateMachine();
+            assertEquals(sealed, machine.getLatestSnapshot().getIndex());
+            assertFalse(Files.exists(legacy.resolve("CURRENT.md5")));
+            assertFalse(Files.exists(receipt), "启动必须消费凭证");
+            var division = restarted.server().getDivision(id);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            while (!division.getInfo().isLeaderReady() && System.nanoTime() < deadline) Thread.sleep(20);
+            assertTrue(division.getInfo().isLeaderReady());
+            var read = ReadKey.newBuilder().setKey(key).build();
+            var reply = client.async().sendReadOnly(RocksStateMachine.message(read.toByteArray())).get(10, TimeUnit.SECONDS);
+            assertTrue(reply.isSuccess());
+            assertEquals("after", StoredValue.parseFrom(reply.getMessage().getContent().toByteArray()).getValue().toStringUtf8());
+        }
+        // A receipt alone is insufficient if systemd did not confirm a clean stop.
+        Files.write(receipt, writtenReceipt);
+        try (var fallback = new RaftNode(cluster, "s1", "127.0.0.1", port, root, metadata, settings)) {
+            assertTrue(Files.isRegularFile(legacy.resolve("CURRENT.md5")));
+            assertFalse(Files.exists(receipt));
+        }
+    }
+
+    private static void write(RaftClient client, ByteString key, String value) throws Exception {
+        var request = WriteBatch.newBuilder().setRequestId(value).setExpiresAtMs(2_000_000_000_000L)
+                .addMutations(Mutation.newBuilder().setKey(key).setValue(ByteString.copyFromUtf8(value))).build();
+        var reply = client.io().send(RocksStateMachine.message(request.toByteArray()));
+        assertTrue(reply.isSuccess());
+        assertEquals("OK", BatchResult.parseFrom(reply.getMessage().getContent().toByteArray()).getCode());
+    }
+
+    @Test @Timeout(45)
+    void 快照校验期间仍可提交日志并读取() throws Exception {
+        int port;
+        try (var socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
+        String cluster = "async-snapshot";
+        var peer = RaftPeer.newBuilder().setId("s1").setAddress("127.0.0.1:" + port).build();
+        var metadata = RaftGroup.valueOf(GroupIds.metadata(cluster), peer);
+        var id = GroupIds.data(cluster, 1, 0);
+        var group = RaftGroup.valueOf(id, peer);
+        var settings = new RaftSettings(1024 * 1024, 100, 0, 1);
+        Path root = home.resolve("async");
+        java.nio.file.Files.createDirectories(root);
+        java.nio.file.Files.writeString(root.resolve("operations.properties"),
+                "async_snapshot_seal=true\nbackground_bytes_per_second=16384\n");
+        ByteString key = ByteString.copyFromUtf8("key");
+        try (var node = new RaftNode(cluster, "s1", "127.0.0.1", port, root, metadata, settings);
+             var client = node.client(group)) {
+            node.addGroup(group);
+            var machine = (RocksStateMachine) node.server().getDivision(id).getStateMachine();
+            byte[] payload = new byte[512 * 1024];
+            new Random(1).nextBytes(payload);
+            var first = WriteBatch.newBuilder().setRequestId("before").setExpiresAtMs(2_000_000_000_000L)
+                    .addMutations(Mutation.newBuilder().setKey(key).setValue(ByteString.copyFrom(payload))).build();
+            var written = client.io().send(RocksStateMachine.message(first.toByteArray()));
+            assertTrue(written.isSuccess());
+            assertEquals("OK", BatchResult.parseFrom(written.getMessage().getContent().toByteArray()).getCode());
+            assertEquals(-1, machine.takeSnapshot());
+            Path sm = root.resolve("raft").resolve(id.getUuid().toString()).resolve("sm");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            boolean staged;
+            do {
+                try (var files = java.nio.file.Files.list(sm)) {
+                    staged = files.anyMatch(p -> p.getFileName().toString().startsWith("pending-snap-"));
+                }
+                if (!staged) Thread.sleep(20);
+            } while (!staged && System.nanoTime() < deadline);
+            assertTrue(staged);
+            assertNull(machine.getLatestSnapshot());
+            var second = first.toBuilder().setRequestId("during")
+                    .setMutations(0, first.getMutations(0).toBuilder().setValue(ByteString.copyFromUtf8("new"))).build();
+            var updated = client.async().send(RocksStateMachine.message(second.toByteArray())).get(5, TimeUnit.SECONDS);
+            assertTrue(updated.isSuccess());
+            assertEquals("OK", BatchResult.parseFrom(updated.getMessage().getContent().toByteArray()).getCode());
+            var read = ReadKey.newBuilder().setKey(key).build();
+            var reply = client.async().sendReadOnly(RocksStateMachine.message(read.toByteArray())).get(5, TimeUnit.SECONDS);
+            assertTrue(reply.isSuccess());
+            assertEquals("new", StoredValue.parseFrom(reply.getMessage().getContent().toByteArray()).getValue().toStringUtf8());
+            assertNull(machine.getLatestSnapshot());
+        }
+        try (var node = new RaftNode(cluster, "s1", "127.0.0.1", port, root, metadata, settings);
+             var client = node.client(group)) {
+            var machine = (RocksStateMachine) node.server().getDivision(id).getStateMachine();
+            var division = node.server().getDivision(id);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            while (!division.getInfo().isLeaderReady() && System.nanoTime() < deadline) Thread.sleep(20);
+            assertTrue(division.getInfo().isLeaderReady());
+            var read = ReadKey.newBuilder().setKey(key).build();
+            var result = client.async().sendReadOnly(RocksStateMachine.message(read.toByteArray())).get(10, TimeUnit.SECONDS);
+            assertTrue(result.isSuccess());
+            assertEquals("new", StoredValue.parseFrom(result.getMessage().getContent().toByteArray()).getValue().toStringUtf8());
+            var recovered = WriteBatch.newBuilder().setRequestId("after-restart").setExpiresAtMs(2_000_000_000_000L)
+                    .addMutations(Mutation.newBuilder().setKey(key).setValue(ByteString.copyFromUtf8("recovered"))).build();
+            var reply = client.io().send(RocksStateMachine.message(recovered.toByteArray()));
+            assertTrue(reply.isSuccess());
+            assertEquals("OK", BatchResult.parseFrom(reply.getMessage().getContent().toByteArray()).getCode());
+            assertFalse(machine.isUntrusted());
+        }
+    }
+
     @Test @Timeout(60)
     void 缺少历史导入上传段会隔离副本并保持到重启后() throws Exception {
         int port;

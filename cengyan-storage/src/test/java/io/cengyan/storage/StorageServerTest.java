@@ -1,6 +1,8 @@
 package io.cengyan.storage;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.protobuf.ByteString;
+import io.cengyan.distributed.StorageGateway;
 import io.cengyan.protocol.proto.ClusterProtocol.*;
 import io.cengyan.raft.RaftSettings;
 import io.cengyan.rpc.RpcClient;
@@ -43,6 +45,20 @@ class StorageServerTest {
             assertEquals("REQUEST_CONFLICT", writeWhenReady(client, config, "request-1", "changed").getCode());
             assertEquals("old", read(client, config));
             assertEquals("CLUSTER_MISMATCH", call(client, "other", 1, "", "ping", ByteString.EMPTY).getCode());
+            try (var gateway = new StorageGateway(config.clusterId(), List.of(config.rpcAddress()))) {
+                assertEquals("CLUSTER_MAINTENANCE", call(client, config.clusterId(), 0, "", "maintenance.flush",
+                        ByteString.copyFromUtf8(java.util.UUID.randomUUID().toString())).getCode());
+                var entered = gateway.call(0, 0, "metadata.maintenance.enter", "", ByteString.EMPTY, Duration.ofSeconds(10));
+                String maintenanceId = new ObjectMapper().readTree(entered.getBody().toByteArray()).path("id").asText();
+                try {
+                    var flushed = call(client, config.clusterId(), 0, "", "maintenance.flush", ByteString.copyFromUtf8(maintenanceId));
+                    assertEquals("OK", flushed.getCode(), flushed.toString());
+                    assertEquals("planned-restart", flushed.getBody().toStringUtf8());
+                    assertEquals("old", read(client, config));
+                } finally {
+                    gateway.call(0, 0, "metadata.maintenance.exit", "", ByteString.EMPTY, Duration.ofSeconds(10));
+                }
+            }
         }
         try (var server = new StorageServer(config); var client = new RpcClient(config.rpcAddress(), config.rpcMaxPayload(), 32)) {
             assertEquals("OK", writeWhenReady(client, config, "request-1", "old").getCode());

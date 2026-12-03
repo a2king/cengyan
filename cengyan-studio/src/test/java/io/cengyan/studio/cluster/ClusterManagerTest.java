@@ -355,6 +355,27 @@ class ClusterManagerTest {
         assertEquals("", ops.maintenance, "终止时选择退出维护模式");
     }
 
+    @Test void restartWaitsForReplicasAfterTheProcessIsReachable() throws Exception {
+        cluster();
+        List<String> order = restartHooks();
+        var checked = new java.util.concurrent.CountDownLatch(1);
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        ops.verifyRestart = id -> {
+            if (id.equals("storage-1") && !ready.get()) {
+                checked.countDown();
+                throw new ClusterError("PROGRESS", "本地分片正在恢复");
+            }
+        };
+        var task = manager.restart(List.of("storage-1", "storage-2"));
+        assertTrue(checked.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(List.of("storage-1"), order);
+        assertFalse(ops.maintenance.isEmpty());
+        ready.set(true);
+        task = await(task);
+        assertEquals(State.DONE, task.state(), task.error());
+        assertEquals(List.of("storage-1", "storage-2"), order);
+    }
+
     @Test void removeStorageChecksReplicasThenDrains() throws Exception {
         cluster();
         ops.replicas = 2;

@@ -82,6 +82,28 @@ class ComputeGqlStandardTest {
             ok(pruned);
             assertTrue(pruned.path("rows").isEmpty(), pruned.toString());
 
+            var trailMetrics = query(token, "", "").put("op", "ops.metrics");
+            var beforeTrail = call(writer, reader, trailMetrics).path("transactionReadPaths");
+            String localTrail = """
+                    MATCH p = TRAIL (start:公司)<-[e:持股]-{0,7}(shareholder:公司)
+                    WHERE id(start) = 'b' AND e[0].比例 > 0.1 AND (e[1] IS NULL OR e[1].比例 > 0.2)
+                    LET path_conprop = REDUCE(acc = 1, rel IN relationships(p) | acc * rel.比例)
+                    RETURN properties(start) AS start_node, properties(shareholder) AS end_node,
+                    collect_list(nodes(p)) AS node_list, collect_list(relationships(p)) AS path_list,
+                    sum(path_conprop) AS total_conprop GROUP BY start_node, end_node FILTER total_conprop >= 0.5 SKIP 0 LIMIT 10
+                    """;
+            var trailResult = call(writer, reader, query(token, "企业", localTrail));
+            ok(trailResult);
+            assertEquals(1, trailResult.path("rows").size());
+            assertEquals(0.6, trailResult.path("rows").get(0).get(4).asDouble(), 1e-9);
+            String trailCount = localTrail.replace("{0,7}", "{1,1}").replace(" SKIP 0 LIMIT 10", "") + "NEXT RETURN count(*)";
+            var countedTrail = call(writer, reader, query(token, "企业", trailCount));
+            ok(countedTrail);
+            assertEquals(JSON.readTree("[[1]]"), countedTrail.path("rows"));
+            var afterTrail = call(writer, reader, trailMetrics).path("transactionReadPaths");
+            assertEquals(beforeTrail.path("scopedTrails").asLong() + 2, afterTrail.path("scopedTrails").asLong());
+            assertEquals(beforeTrail.path("fullViewScanPages").asLong(), afterTrail.path("fullViewScanPages").asLong());
+
             ObjectNode update = query(token, "企业", "MATCH (a:公司 {id: 'a'}) SET a.注册资本 = 100.0 REMOVE a.备注 RETURN a.注册资本 AS 资本, a.备注 AS 备注");
             JsonNode updated = call(writer, reader, update);
             ok(updated);
@@ -105,6 +127,47 @@ class ComputeGqlStandardTest {
                     "MATCH (n:公司) WHERE NOT EXISTS { (n)-[:持股]->() } RETURN n.名称 -- 注释"));
             ok(exists);
             assertEquals("乙", exists.path("rows").get(0).get(0).asText(), exists.toString());
+
+            var metrics = query(token, "", "").put("op", "ops.metrics");
+            var before = call(writer, reader, metrics).path("transactionReadPaths");
+            assertTrue(before.isObject());
+            ok(call(writer, reader, query(token, "企业", "INSERT (a {id:'b'})-[:持股 {id:'scoped', 比例:0.25}]->(b {id:'a'})")));
+            String scopedRead = "MATCH (a:公司 {id:'b'})-[e:持股]->(b) RETURN e, b.id AS dst";
+            String scopedEdge = "MATCH (a:公司 {id:'b'})-[e:持股 {id:'scoped'}]->(b) ";
+            var insertedEdge = call(writer, reader, query(token, "企业", scopedRead));
+            ok(insertedEdge);
+            assertEquals(0.25, insertedEdge.path("rows").get(0).get(0).path("properties").path("比例").asDouble());
+            ok(call(writer, reader, query(token, "企业", scopedEdge + "SET e.比例 = 0.5")));
+            var updatedEdge = call(writer, reader, query(token, "企业", scopedRead));
+            ok(updatedEdge);
+            assertEquals(0.5, updatedEdge.path("rows").get(0).get(0).path("properties").path("比例").asDouble());
+            ok(call(writer, reader, query(token, "企业", scopedEdge + "DELETE e")));
+            var deletedEdge = call(writer, reader, query(token, "企业", scopedRead));
+            ok(deletedEdge);
+            assertTrue(deletedEdge.path("rows").isEmpty());
+            var after = call(writer, reader, metrics).path("transactionReadPaths");
+            assertEquals(before.path("standaloneInserts").asLong() + 1, after.path("standaloneInserts").asLong());
+            assertEquals(before.path("scopedMatches").asLong() + 5, after.path("scopedMatches").asLong());
+            assertEquals(before.path("fullViewScanPages").asLong(), after.path("fullViewScanPages").asLong());
+
+            ok(call(writer, reader, query(token, "企业", "INSERT (a {id:'b'})-[:持股 {id:'reverse'}]->(b {id:'a'})")));
+            var endpoints = JSON.createObjectNode();
+            endpoints.putArray("sources").add("a").add("b").add("missing");
+            endpoints.putArray("targets").add("a").add("b");
+            var bounded = query(token, "企业", "MATCH (a)-[e:持股]->(b) "
+                    + "WHERE id(a) IN $sources AND b.id IN $targets RETURN e.id AS edge");
+            bounded.set("params", endpoints);
+            var both = call(writer, reader, bounded);
+            ok(both);
+            assertEquals(JSON.readTree("[[\"e1\"],[\"reverse\"]]"), both.path("rows"));
+            ok(call(writer, reader, query(token, "企业", "MATCH (a {id:'b'})-[e:持股]->(b {id:'a'}) DELETE e")));
+            var remaining = call(writer, reader, query(token, "企业",
+                    "MATCH (a)-[e:持股]->(b) WHERE id(a) = 'a' RETURN b.id"));
+            ok(remaining);
+            assertEquals(JSON.readTree("[[\"b\"]]"), remaining.path("rows"));
+            var afterEndpoints = call(writer, reader, metrics).path("transactionReadPaths");
+            assertEquals(after.path("scopedMatches").asLong() + 3, afterEndpoints.path("scopedMatches").asLong());
+            assertEquals(after.path("fullViewScanPages").asLong(), afterEndpoints.path("fullViewScanPages").asLong());
 
             JsonNode deleted = call(writer, reader, query(token, "企业", "MATCH (b:公司 {id: 'b'}) DETACH DELETE b FINISH"));
             ok(deleted);
