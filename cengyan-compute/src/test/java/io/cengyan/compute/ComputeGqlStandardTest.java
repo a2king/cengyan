@@ -106,6 +106,28 @@ class ComputeGqlStandardTest {
             ok(exists);
             assertEquals("乙", exists.path("rows").get(0).get(0).asText(), exists.toString());
 
+            var metrics = query(token, "", "").put("op", "ops.metrics");
+            var before = call(writer, reader, metrics).path("transactionReadPaths");
+            assertTrue(before.isObject());
+            ok(call(writer, reader, query(token, "企业", "INSERT (a {id:'b'})-[:持股 {id:'scoped', 比例:0.25}]->(b {id:'a'})")));
+            String scopedRead = "MATCH (a:公司 {id:'b'})-[e:持股]->(b) RETURN e, b.id AS dst";
+            String scopedEdge = "MATCH (a:公司 {id:'b'})-[e:持股 {id:'scoped'}]->(b) ";
+            var insertedEdge = call(writer, reader, query(token, "企业", scopedRead));
+            ok(insertedEdge);
+            assertEquals(0.25, insertedEdge.path("rows").get(0).get(0).path("properties").path("比例").asDouble());
+            ok(call(writer, reader, query(token, "企业", scopedEdge + "SET e.比例 = 0.5")));
+            var updatedEdge = call(writer, reader, query(token, "企业", scopedRead));
+            ok(updatedEdge);
+            assertEquals(0.5, updatedEdge.path("rows").get(0).get(0).path("properties").path("比例").asDouble());
+            ok(call(writer, reader, query(token, "企业", scopedEdge + "DELETE e")));
+            var deletedEdge = call(writer, reader, query(token, "企业", scopedRead));
+            ok(deletedEdge);
+            assertTrue(deletedEdge.path("rows").isEmpty());
+            var after = call(writer, reader, metrics).path("transactionReadPaths");
+            assertEquals(before.path("standaloneInserts").asLong() + 1, after.path("standaloneInserts").asLong());
+            assertEquals(before.path("scopedMatches").asLong() + 5, after.path("scopedMatches").asLong());
+            assertEquals(before.path("fullViewScanPages").asLong(), after.path("fullViewScanPages").asLong());
+
             JsonNode deleted = call(writer, reader, query(token, "企业", "MATCH (b:公司 {id: 'b'}) DETACH DELETE b FINISH"));
             ok(deleted);
             JsonNode left = call(writer, reader, query(token, "企业", "MATCH (n:公司) RETURN count(*) AS n"));
