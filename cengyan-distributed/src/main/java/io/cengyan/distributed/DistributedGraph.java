@@ -307,7 +307,17 @@ public final class DistributedGraph {
     }
 
     private List<Entity> deletionPage(GraphDefinition graph, Value vertex, boolean out, int limit) {
-        var scope = readScope(graph.getId());
+        var scope = scopedRead(graph);
+        try {
+            deletionPage(graph, vertex, out, limit, scope);
+            scope.freezeScopedDecisions();
+            return deletionPage(graph, vertex, out, limit, scope);
+        } catch (TransactionEngine.ScopedReadChanged changed) {
+            return deletionPage(graph, vertex, out, limit, readScope(graph.getId()));
+        }
+    }
+
+    private List<Entity> deletionPage(GraphDefinition graph, Value vertex, boolean out, int limit, TransactionEngine.QueryScope scope) {
         List<Entity> result = new ArrayList<>();
         int part = EntityCodec.part(true, vertex, graph);
         for (String type : edgeTypes(graph, null)) {
@@ -861,15 +871,7 @@ public final class DistributedGraph {
     }
     private void settleTransactions(GraphDefinition graph) {
         for (int part = 0; part < graph.getPartitions(); part++) {
-            ByteString after = ByteString.EMPTY; String cursor = "";
-            do {
-                ScanPage page = storage.scan(graph.getId(), part, TransactionEngine.TX_PREFIX, after, 128, cursor);
-                for (var entry : page.getEntriesList()) try {
-                    TransactionRecord record = TransactionRecord.parseFrom(entry.getValue());
-                    if (!record.getFinalized()) transactions.resume(record);
-                } catch (com.google.protobuf.InvalidProtocolBufferException ex) { throw new ClusterException("CORRUPT_DATA", "索引构建前事务记录损坏", ex); }
-                if (!page.getMore()) break; after = page.getLastKey(); cursor = page.getCursorId();
-            } while (true);
+            transactions.settlePartition(graph.getId(), part);
         }
     }
     /** 边的 ID 只在边类型内唯一，删除时必须给出边类型。 */
@@ -890,28 +892,22 @@ public final class DistributedGraph {
             } catch (com.google.protobuf.InvalidProtocolBufferException ex) { throw new ClusterException("CORRUPT_DATA", "重试票据损坏", ex); }
         }
         int part = EntityCodec.part(false, edgeId, graph);
-        Entity edge;
-        Map<Located, ByteString> cells = null;
-        if (expected == null) {
-            edge = get(graph, false, type, edgeId, readScope(graph.getId()));
-            if (edge == null) return;
-        } else {
-            ByteString key = EntityCodec.key(expected, graph);
-            ByteString encoded = storage.get(graph.getId(), part, key);
-            ByteString visible = singleEntityReadScope(graph).value(encoded);
-            if (visible == null || !expected.equals(EntityCodec.entity(visible)))
-                throw new ClusterException("WRITE_CONFLICT", "GQL 读取的边在删除前已改变");
-            edge = expected;
-            cells = new HashMap<>();
-            cells.put(new Located(part, key), encoded);
-        }
+        if (expected == null && EntityCodec.type(graph, false, type) == null) return;
+        ByteString key = EntityCodec.key(false, type, edgeId, graph);
+        ByteString encoded = storage.get(graph.getId(), part, key);
+        ByteString visible = singleEntityReadScope(graph).value(encoded);
+        Entity edge = visible == null ? null : EntityCodec.entity(visible);
+        if (expected != null && !expected.equals(edge)) throw new ClusterException("WRITE_CONFLICT", "GQL 读取的边在删除前已改变");
+        if (edge == null) return;
+        Map<Located, ByteString> cells = new HashMap<>();
+        cells.put(new Located(part, key), encoded);
         Map<Located, ConditionalMutation> changes = new LinkedHashMap<>();
         add(graph, part, EntityCodec.key(edge, graph), ByteString.EMPTY, true, changes, cells);
         add(graph, EntityCodec.part(true, edge.getSource(), graph), EntityCodec.adjacency(true, type, edge.getSource(), edgeId, graph), ByteString.EMPTY, true, changes);
         add(graph, EntityCodec.part(true, edge.getTarget(), graph), EntityCodec.adjacency(false, type, edge.getTarget(), edgeId, graph), ByteString.EMPTY, true, changes);
         for (IndexDefinition index : graph.getIndexesList()) if (!index.getPending() && !index.getNode() && index.getTypeName().equals(edge.getType())) {
-            ByteString key = EntityCodec.indexEntry(index, edge, graph);
-            if (key != null) add(graph, index.getUnique() ? PartitionRouter.partOf(key.toByteArray(), graph.getPartitions()) : EntityCodec.part(false, edgeId, graph), key, ByteString.EMPTY, true, changes);
+            ByteString indexKey = EntityCodec.indexEntry(index, edge, graph);
+            if (indexKey != null) add(graph, index.getUnique() ? PartitionRouter.partOf(indexKey.toByteArray(), graph.getPartitions()) : part, indexKey, ByteString.EMPTY, true, changes);
         }
         commit(requestId, graph, changes, timeout, inputDigest(graph, List.of(edge), false), new BulkResult(1, 0, 0));
     }
@@ -1126,10 +1122,13 @@ public final class DistributedGraph {
             catch (Exception ex) { throw new ClusterException("PROTOCOL_ERROR", "事务响应损坏", ex); }
             return new BulkResult(saved.getAffected(), saved.getDuplicates(), saved.getSkipped());
         }
-        ByteString encoded = storage.get(graph.getId(), stub.getCoordinatorPart(), TransactionEngine.transactionKey(requestId));
+        ByteString encoded = transactions.findRecord(graph.getId(), stub.getCoordinatorPart(), requestId);
         if (encoded == null) return null;
         try {
             TransactionRecord existing = TransactionRecord.parseFrom(encoded);
+            if (existing.getFinalized() && existing.getState() == TransactionState.ABORTED) {
+                throw new ClusterException(existing.getErrorCode(), existing.getErrorMessage());
+            }
             if (!existing.getFinalized() || existing.getState() != TransactionState.COMMITTED) {
                 if (existing.getPlan().getParticipantsCount() == 0) {
                     ByteString savedPlan = storage.get(graph.getId(), existing.getPlan().getCoordinatorPart(), TransactionEngine.transactionPlanKey(requestId));

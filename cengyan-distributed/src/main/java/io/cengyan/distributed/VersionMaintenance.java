@@ -32,15 +32,27 @@ public final class VersionMaintenance {
     }
 
     public void collect(TransactionRecord transaction, long now) {
-        if (!transaction.getFinalized() || transaction.getDecidedAtMs() <= 0 || now - transaction.getDecidedAtMs() < retentionMs + readProtectionMs) return;
+        if (!transaction.getFinalized() || transaction.getDecidedAtMs() <= 0 || transaction.getDecidedAtMs() > collectThrough(now)) return;
         TransactionRecord onKey = transaction;
         TransactionPlan summary = transaction.getPlan();
         ByteString savedPlan = null;
         if (summary.getParticipantsCount() == 0) {
             savedPlan = storage.get(summary.getGraphId(), summary.getCoordinatorPart(), TransactionEngine.transactionPlanKey(summary.getTransactionId()));
             if (savedPlan == null) {
+                if (archiveEnabled(onKey)) {
+                    var command = StorageGateway.batch("transaction.archive/" + summary.getTransactionId())
+                            .addConditions(StorageGateway.condition(TransactionEngine.transactionPlanKey(summary.getTransactionId()), null))
+                            .addMutations(Mutation.newBuilder().setKey(TransactionEngine.transactionGcKey(summary.getTransactionId())).setDelete(true))
+                            .addMutations(Mutation.newBuilder().setKey(TransactionEngine.dueKey(onKey)).setDelete(true));
+                    archive(command, onKey);
+                    try { storage.write(summary.getGraphId(), summary.getCoordinatorPart(), command.build()); }
+                    catch (ClusterException ex) { if (!ex.code().equals("WRITE_CONFLICT")) throw ex; }
+                    return;
+                }
                 deleteIfPresent(summary.getGraphId(), summary.getCoordinatorPart(), TransactionEngine.transactionGcKey(summary.getTransactionId()),
                         "transaction.gc.stub/" + summary.getTransactionId());
+                deleteIfPresent(summary.getGraphId(), summary.getCoordinatorPart(), TransactionEngine.dueKey(onKey),
+                        "transaction.gc.due.stub/" + summary.getTransactionId());
                 return;
             }
             try { transaction = TransactionRecord.parseFrom(savedPlan); }
@@ -90,13 +102,15 @@ public final class VersionMaintenance {
         ByteString gcBytes = storage.get(plan.getGraphId(), plan.getCoordinatorPart(), gcKey);
         // 长寿命状态机子命令不能因协调记录消失而重新 BEGIN；保留一个终态墓碑。
         TransactionRecord tombstone = onKey.toBuilder().setPlan(plan.toBuilder().clearParticipants()).build();
-        var command = StorageGateway.batch("transaction.gc/" + plan.getTransactionId())
-                .addConditions(StorageGateway.condition(key, onKey.toByteString()))
+        var command = StorageGateway.batch("transaction.gc/" + plan.getTransactionId());
+        if (archiveEnabled(onKey)) archive(command, onKey);
+        else command.addConditions(StorageGateway.condition(key, onKey.toByteString()))
                 .addMutations(TransactionEngine.put(key, tombstone.toByteString()));
         if (savedPlan != null) command.addConditions(StorageGateway.condition(planKey, savedPlan))
                 .addMutations(Mutation.newBuilder().setKey(planKey).setDelete(true));
         if (gcBytes != null) command.addConditions(StorageGateway.condition(gcKey, gcBytes))
                 .addMutations(Mutation.newBuilder().setKey(gcKey).setDelete(true));
+        command.addMutations(Mutation.newBuilder().setKey(TransactionEngine.dueKey(onKey)).setDelete(true));
         try { storage.write(plan.getGraphId(), plan.getCoordinatorPart(), command.build()); }
         catch (ClusterException ex) { if (!ex.code().equals("WRITE_CONFLICT")) throw ex; }
         // 先去掉对外提交票据，过期 ID 不能继续声明持久可重放；子操作墓碑保守保留。
@@ -107,6 +121,26 @@ public final class VersionMaintenance {
         ByteString saved = storage.get(ticketGraph, ticketPart, ticket);
         if (saved != null) storage.write(ticketGraph, ticketPart, StorageGateway.batch("request.gc/" + plan.getTransactionId())
                 .addConditions(StorageGateway.condition(ticket, saved)).addMutations(Mutation.newBuilder().setKey(ticket).setDelete(true)).build());
+    }
+
+    public long collectThrough(long now) { return now - retentionMs - readProtectionMs; }
+
+    private boolean archiveEnabled(TransactionRecord record) {
+        var plan = record.getPlan();
+        return Boolean.getBoolean("cengyan.transaction_terminal_archive")
+                && TransactionEngine.TX_INDEX_COMPLETE.equals(storage.get(plan.getGraphId(), plan.getCoordinatorPart(),
+                TransactionEngine.indexProgressKey(false)));
+    }
+
+    private static void archive(WriteBatch.Builder batch, TransactionRecord record) {
+        var plan = record.getPlan();
+        var live = TransactionEngine.transactionKey(plan.getTransactionId());
+        var archive = TransactionEngine.archivedKey(plan.getTransactionId());
+        batch.addConditions(StorageGateway.condition(archive, null))
+                .addConditions(StorageGateway.condition(live, record.toByteString()))
+                .addMutations(TransactionEngine.put(archive, record.toBuilder()
+                        .setPlan(plan.toBuilder().clearParticipants()).build().toByteString()))
+                .addMutations(Mutation.newBuilder().setKey(live).setDelete(true));
     }
     private void deleteIfPresent(long graph, int part, ByteString key, String requestId) {
         ByteString saved = storage.get(graph, part, key);

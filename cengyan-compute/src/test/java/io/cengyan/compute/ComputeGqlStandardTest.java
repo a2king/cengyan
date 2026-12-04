@@ -61,6 +61,22 @@ class ComputeGqlStandardTest {
             assertEquals("甲", inserted.path("rows").get(0).get(0).asText(), inserted.toString());
             assertEquals(0.6, inserted.path("rows").get(0).get(1).asDouble(), 1e-9);
 
+            String previousView = System.setProperty("cengyan.transaction_read_views", "true");
+            try {
+                var request = query(token, "", "").put("op", "ops.metrics");
+                var before = call(writer, reader, request).path("transactionReadPaths");
+                var result = call(writer, reader, query(token, "企业", "MATCH (n:公司) RETURN n.名称"));
+                ok(result);
+                assertEquals(2, result.path("rows").size());
+                var after = call(writer, reader, request).path("transactionReadPaths");
+                assertEquals(before.path("pinnedViews").asLong() + 1, after.path("pinnedViews").asLong());
+                assertTrue(after.path("pinnedDecisionReads").asLong() > before.path("pinnedDecisionReads").asLong());
+                assertEquals(before.path("fullViewScanPages").asLong(), after.path("fullViewScanPages").asLong());
+            } finally {
+                if (previousView == null) System.clearProperty("cengyan.transaction_read_views");
+                else System.setProperty("cengyan.transaction_read_views", previousView);
+            }
+
             var walkMetrics = query(token, "", "").put("op", "ops.metrics");
             var beforeWalk = call(writer, reader, walkMetrics).path("transactionReadPaths");
             var walkCount = call(writer, reader, query(token, "企业", """

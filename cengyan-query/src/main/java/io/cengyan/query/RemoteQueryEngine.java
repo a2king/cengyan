@@ -34,13 +34,14 @@ public final class RemoteQueryEngine {
                                        long scopedTrails, long scopedTrailFallbacks, long scopedTrailDecisions,
                                        long scopedWalkCounts, long scopedWalkCountFallbacks,
                                        long scopedPaths, long scopedPathFallbacks, long scopedPathBudgetFallbacks,
-                                       long scopedPathViewChangedFallbacks) { }
+                                       long scopedPathViewChangedFallbacks, long pinnedViews, long pinnedDecisionReads) { }
 
     public static TransactionReadPaths transactionReadPaths() {
         return new TransactionReadPaths(STANDALONE_INSERTS.sum(), SCOPED_MATCHES.sum(), SCOPED_FALLBACKS.sum(),
                 TransactionEngine.fullViewScanPages(), SCOPED_TRAILS.sum(), SCOPED_TRAIL_FALLBACKS.sum(), SCOPED_TRAIL_DECISIONS.sum(),
                 SCOPED_WALK_COUNTS.sum(), SCOPED_WALK_COUNT_FALLBACKS.sum(), SCOPED_PATHS.sum(), SCOPED_PATH_FALLBACKS.sum(),
-                SCOPED_PATH_BUDGET_FALLBACKS.sum(), SCOPED_PATH_VIEW_CHANGED_FALLBACKS.sum());
+                SCOPED_PATH_BUDGET_FALLBACKS.sum(), SCOPED_PATH_VIEW_CHANGED_FALLBACKS.sum(),
+                TransactionEngine.pinnedViews(), TransactionEngine.pinnedDecisionReads());
     }
 
     private final DistributedCatalog catalog;

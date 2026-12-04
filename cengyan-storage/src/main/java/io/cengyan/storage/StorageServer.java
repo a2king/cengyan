@@ -62,6 +62,7 @@ public final class StorageServer implements AutoCloseable {
     private final RaftMaintenance maintenanceGate;
     /** 历史版本压缩：保留期来自 version_retention_ms，决定分片库里旧版本占用。 */
     private final io.cengyan.distributed.VersionMaintenance versions;
+    private final long versionReadProtectionMs;
     private final ThreadPoolExecutor writers;
     private final ThreadPoolExecutor writeParticipants;
     private final ThreadPoolExecutor dataRequests;
@@ -139,7 +140,8 @@ public final class StorageServer implements AutoCloseable {
         dropCleanup = new DroppedGraphCleanup(config, node, gateway, closed);
         maintenanceGate = new RaftMaintenance(config, gateway, node);
         replicaBootstrap = new ReplicaBootstrap(config, gateway, node, reconfigurers);
-        versions = new io.cengyan.distributed.VersionMaintenance(gateway, config.versionRetentionMs(), config.readProtectionMs());
+        versionReadProtectionMs = config.readProtectionMs();
+        versions = new io.cengyan.distributed.VersionMaintenance(gateway, config.versionRetentionMs(), versionReadProtectionMs);
         writers = writePool(config.writeThreads(), "storage-writer");
         writeParticipants = writePool(config.writeThreads(), "storage-write-participant");
         dataRequests = writePool(config.writeThreads(), "storage-data-request");
@@ -785,8 +787,13 @@ public final class StorageServer implements AutoCloseable {
                         return;
                     }
                     var command = read ? null : WriteBatch.parseFrom(inbound.getBody());
-                    if (read) ReadKey.parseFrom(inbound.getBody());
-                    else {
+                    if (read) {
+                        ReadKey key = ReadKey.parseFrom(inbound.getBody());
+                        if (key.getOpenTransactionView() && key.getTransactionViewTtlMs() > versionReadProtectionMs) {
+                            result.complete(response("TRANSACTION_VIEW_UNAVAILABLE", "查询期限超过 Storage 的事务版本读保护期", ByteString.EMPTY));
+                            return;
+                        }
+                    } else {
                         if (inbound.getContext().getControllerEpoch() != command.getControllerEpoch()) {
                             result.complete(response("INVALID_ARGUMENT", "控制命令任期与请求上下文不一致", ByteString.EMPTY)); return;
                         }
@@ -891,6 +898,9 @@ public final class StorageServer implements AutoCloseable {
         json.put("coordinatorThreads", config.coordinatorThreads());
         json.put("transactionRecoveryThreads", config.transactionRecoveryThreads());
         json.put("transactionRecoveryIntervalMs", config.transactionRecoveryIntervalMs());
+        json.put("indexedTransactionMaintenance", Boolean.getBoolean("cengyan.indexed_transaction_maintenance"));
+        json.put("transactionIndexPages", transactionIndexPages.sum());
+        json.put("legacyTransactionRecoveryPages", legacyTransactionRecoveryPages.sum());
         json.put("writeActive", writers.getActiveCount());
         json.put("writeQueued", writers.getQueue().size());
         json.put("writeParticipantActive", writeParticipants.getActiveCount());
@@ -1186,7 +1196,7 @@ public final class StorageServer implements AutoCloseable {
         replicaBootstrap.expireManifests();
         if (closed.get()) return;
         for (RocksStateMachine machine : node.importMachines()) {
-            try { machine.purgeSnapshotTemps(SNAPSHOT_TEMP_IDLE_MS); }
+            try { machine.expireReadViews(); machine.purgeSnapshotTemps(SNAPSHOT_TEMP_IDLE_MS); }
             catch (Exception ex) { org.slf4j.LoggerFactory.getLogger(StorageServer.class).warn("快照接收残留清理失败，下一分钟重试：{}", ex.toString()); }
         }
     }
@@ -1223,6 +1233,126 @@ public final class StorageServer implements AutoCloseable {
     }
 
     private void recoverGroup(org.apache.ratis.protocol.RaftGroupId groupId, boolean purgeDue) throws Exception {
+        if (Boolean.getBoolean("cengyan.indexed_transaction_maintenance")) {
+            boolean indexed = advanceTransactionIndex(groupId, TransactionEngine.indexProgressKey(false), false);
+            if (indexed) {
+                ByteString key = TransactionEngine.indexProgressKey(true);
+                if (Boolean.getBoolean("cengyan.transaction_terminal_archive")) {
+                    advanceTransactionIndex(groupId, key, true);
+                } else {
+                    ByteString progress = maintenanceGet(groupId, key);
+                    if (progress != null) maintenanceWrite(groupId, StorageGateway.batch("maintenance.tx-unindex-archive/" + java.util.UUID.randomUUID())
+                            .addConditions(StorageGateway.condition(key, progress))
+                            .addMutations(Mutation.newBuilder().setKey(key).setDelete(true)));
+                }
+            }
+            recoverTransactionIndex(groupId, TransactionEngine.TX_PENDING_PREFIX);
+            recoverTransactionIndex(groupId, TransactionEngine.TX_DUE_PREFIX);
+        } else recoverLegacyTransactions(groupId);
+        recoverDeletes(groupId);
+        if (purgeDue) cleanupIdempotency(groupId);
+    }
+
+    private static final int TRANSACTION_INDEX_PAGES_PER_ROUND = 8;
+    private record MaintenanceIndex(RaftGroupId group, ByteString prefix) { }
+    private final java.util.concurrent.ConcurrentMap<MaintenanceIndex, ByteString> transactionPositions = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.LongAdder transactionIndexPages = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder legacyTransactionRecoveryPages = new java.util.concurrent.atomic.LongAdder();
+
+    private ByteString maintenanceRead(RaftGroupId group, ReadKey key) throws Exception {
+        var command = RaftClientRequest.newBuilder().setClientId(clientId).setServerId(node.server().getId()).setGroupId(group)
+                .setCallId(calls.incrementAndGet()).setType(RaftClientRequest.readRequestType()).setTimeoutMs(5000)
+                .setMessage(RocksStateMachine.message(key.toByteArray())).build();
+        var reply = node.server().submitClientRequestAsync(command).get(5, TimeUnit.SECONDS);
+        if (!reply.isSuccess()) throw new IOException("分片已失去事务维护读权限");
+        return ByteString.copyFrom(reply.getMessage().getContent().toByteArray());
+    }
+
+    private ByteString maintenanceGet(RaftGroupId group, ByteString key) throws Exception {
+        var value = StoredValue.parseFrom(maintenanceRead(group, ReadKey.newBuilder().setKey(key).build()));
+        return value.getFound() ? value.getValue() : null;
+    }
+
+    private boolean maintenanceWrite(RaftGroupId group, WriteBatch.Builder batch) throws Exception {
+        var command = RaftClientRequest.newBuilder().setClientId(clientId).setServerId(node.server().getId()).setGroupId(group)
+                .setCallId(calls.incrementAndGet()).setType(RaftClientRequest.writeRequestType()).setTimeoutMs(5000)
+                .setMessage(RocksStateMachine.message(batch.build().toByteArray())).build();
+        var reply = node.server().submitClientRequestAsync(command).get(5, TimeUnit.SECONDS);
+        if (!reply.isSuccess()) throw new IOException("分片已失去事务维护写权限");
+        String code = BatchResult.parseFrom(reply.getMessage().getContent().toByteArray()).getCode();
+        if (code.equals("WRITE_CONFLICT")) return false;
+        if (!code.equals("OK")) throw new IOException("事务维护写入失败：" + code);
+        return true;
+    }
+
+    private ScanPage transactionIndexPage(RaftGroupId group, ByteString prefix, ByteString after, boolean history) throws Exception {
+        var read = ReadKey.newBuilder().setKey(prefix).setScan(true).setResumeTransactionIndex(true)
+                .setAfterKey(after).setLimit(history ? 256 : 128).setMaxBytes(1024 * 1024).setTransactionSummaries(history).build();
+        var page = ScanPage.parseFrom(maintenanceRead(group, read));
+        if (!page.getCursorId().isEmpty()) {
+            try { maintenanceRead(group, ReadKey.newBuilder().setCloseCursor(true).setCursorId(page.getCursorId()).build()); }
+            catch (Exception ignored) { /* The replica also expires abandoned cursors. */ }
+        }
+        return page;
+    }
+
+    private boolean advanceTransactionIndex(RaftGroupId group, ByteString key, boolean terminalOnly) throws Exception {
+        ByteString progress = maintenanceGet(group, key);
+        for (int i = 0; i < TRANSACTION_INDEX_PAGES_PER_ROUND && !closed.get(); i++) {
+            if (TransactionEngine.TX_INDEX_COMPLETE.equals(progress)) return true;
+            var page = transactionIndexPage(group, TransactionEngine.TX_PREFIX, progress == null ? ByteString.EMPTY : progress, true);
+            var batch = StorageGateway.batch("maintenance.tx-index/" + java.util.UUID.randomUUID())
+                    .addConditions(StorageGateway.condition(key, progress));
+            for (var item : page.getEntriesList()) {
+                var record = TransactionRecord.parseFrom(item.getValue());
+                if (record.getFinalized() ? record.getDecidedAtMs() > 0 : !terminalOnly) {
+                    batch.addMutations(TransactionEngine.indexEntry(record));
+                }
+            }
+            var next = page.getMore() ? page.getLastKey() : TransactionEngine.TX_INDEX_COMPLETE;
+            batch.addMutations(TransactionEngine.put(key, next));
+            if (!maintenanceWrite(group, batch)) return false;
+            progress = next;
+            transactionIndexPages.increment();
+        }
+        return TransactionEngine.TX_INDEX_COMPLETE.equals(progress);
+    }
+
+    private void recoverTransactionIndex(RaftGroupId group, ByteString prefix) throws Exception {
+        boolean pending = prefix.equals(TransactionEngine.TX_PENDING_PREFIX);
+        var key = new MaintenanceIndex(group, prefix);
+        var after = transactionPositions.getOrDefault(key, ByteString.EMPTY);
+        var page = transactionIndexPage(group, prefix, after, false);
+        transactionIndexPages.increment();
+        long now = System.currentTimeMillis();
+        for (var item : page.getEntriesList()) {
+            if (closed.get()) return;
+            if (!pending && Long.parseLong(item.getKey().toStringUtf8().substring(prefix.size(), prefix.size() + 19)) > versions.collectThrough(now)) {
+                transactionPositions.remove(key);
+                return;
+            }
+            transactionPositions.put(key, item.getKey());
+            try {
+                String id = item.getValue().toStringUtf8();
+                ByteString raw = maintenanceGet(group, TransactionEngine.transactionKey(id));
+                TransactionRecord record = raw == null ? null : TransactionRecord.parseFrom(raw);
+                if (record == null || pending == record.getFinalized()) {
+                    maintenanceWrite(group, StorageGateway.batch("maintenance.tx-unindex/" + java.util.UUID.randomUUID())
+                            .addConditions(StorageGateway.condition(item.getKey(), item.getValue()))
+                            .addMutations(Mutation.newBuilder().setKey(item.getKey()).setDelete(true)));
+                } else if (pending && TransactionEngine.acquire(id)) {
+                    try { transactions.resume(record); }
+                    finally { TransactionEngine.release(id); }
+                } else if (!pending) versions.collect(record, now);
+            } catch (Exception ex) {
+                if (ex instanceof InterruptedException interrupted) throw interrupted;
+                org.slf4j.LoggerFactory.getLogger(StorageServer.class).debug("待办事务将在下一次遍历时重试：{}", ex.toString());
+            }
+        }
+        if (!page.getMore()) transactionPositions.remove(key);
+    }
+
+    private void recoverLegacyTransactions(RaftGroupId groupId) throws Exception {
         var read = ReadKey.newBuilder().setKey(TransactionEngine.TX_PREFIX).setScan(true).setLimit(100).setMaxBytes(7 * 1024 * 1024).build();
         ByteString after = ByteString.EMPTY;
         String cursor = "";
@@ -1234,6 +1364,7 @@ public final class StorageServer implements AutoCloseable {
             var reply = node.server().submitClientRequestAsync(request).get(5, TimeUnit.SECONDS);
             if (!reply.isSuccess()) break;
             ScanPage page = ScanPage.parseFrom(reply.getMessage().getContent().toByteArray());
+            legacyTransactionRecoveryPages.increment();
             for (var row : page.getEntriesList()) {
                 TransactionRecord record = TransactionRecord.parseFrom(row.getValue());
                 if (!record.getFinalized() && TransactionEngine.acquire(record.getPlan().getTransactionId())) {
@@ -1262,6 +1393,9 @@ public final class StorageServer implements AutoCloseable {
             gcAfter = page.getLastKey();
             gcCursor = page.getCursorId();
         } while (!closed.get());
+    }
+
+    private void recoverDeletes(RaftGroupId groupId) throws Exception {
         ByteString deleteAfter = ByteString.EMPTY;
         String deleteCursor = "";
         do {
@@ -1275,13 +1409,17 @@ public final class StorageServer implements AutoCloseable {
             ScanPage page = ScanPage.parseFrom(reply.getMessage().getContent().toByteArray());
             for (var row : page.getEntriesList()) {
                 DeleteTask task = DeleteTask.parseFrom(row.getValue());
-                if (!task.getCompleted()) new DistributedGraph(gateway).resumeDelete(task);
+                if (!task.getCompleted()) {
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(versionReadProtectionMs, 1_800_000));
+                    try (var budget = StorageGateway.budget(Long.MAX_VALUE, closed::get, deadline)) {
+                        new DistributedGraph(gateway).resumeDelete(task);
+                    }
+                }
             }
             if (!page.getMore()) break;
             deleteAfter = page.getLastKey();
             deleteCursor = page.getCursorId();
         } while (!closed.get());
-        if (purgeDue) cleanupIdempotency(groupId);
     }
     private void cleanupIdempotency(org.apache.ratis.protocol.RaftGroupId groupId) throws Exception {
         ByteString after = ByteString.EMPTY; String cursor = "";

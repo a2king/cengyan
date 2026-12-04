@@ -18,11 +18,17 @@ public final class TransactionEngine {
     public static final int MAX_PLAN_MAX_BYTES = 64 * 1024 * 1024;
     private static volatile int planMaxBytes = DEFAULT_PLAN_MAX_BYTES;
     private static final java.util.concurrent.atomic.LongAdder FULL_VIEW_SCAN_PAGES = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder PINNED_VIEWS = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder PINNED_DECISION_READS = new java.util.concurrent.atomic.LongAdder();
     public static final ByteString TX_PREFIX = text("__tx/");
     /** 已结束事务的完整计划。键不在 {@link #TX_PREFIX} 下，扫描协调记录时不会读到它。 */
     public static final ByteString TX_PLAN_PREFIX = text("__txplan/");
     /** 还没做过版本压缩的已结束事务。恢复只扫这些小记录，到期后再点读计划。 */
     public static final ByteString TX_GC_PREFIX = text("__txgc/");
+    public static final ByteString TX_PENDING_PREFIX = text("__tx_pending/");
+    public static final ByteString TX_DUE_PREFIX = text("__tx_due/");
+    public static final ByteString TX_INDEX_COMPLETE = text("complete");
+    private static final ByteString TX_ARCHIVE_PREFIX = text("__tx_terminal/");
     private final StorageGateway storage;
     private final Executor participants;
     /** 本进程正在执行的事务。恢复线程跳过它们，避免把进行中的提交再跑一遍。 */
@@ -81,9 +87,27 @@ public final class TransactionEngine {
     }
     public static int planMaxBytes() { return planMaxBytes; }
     public static long fullViewScanPages() { return FULL_VIEW_SCAN_PAGES.sum(); }
+    public static long pinnedViews() { return PINNED_VIEWS.sum(); }
+    public static long pinnedDecisionReads() { return PINNED_DECISION_READS.sum(); }
     public static ByteString transactionKey(String id) { return text("__tx/" + id); }
+    public static ByteString indexProgressKey(boolean archive) {
+        long epoch = Long.parseLong(System.getProperty("cengyan.transaction_index_epoch", "1"));
+        if (epoch < 1) throw new IllegalArgumentException("事务待办索引回填批次必须为正整数");
+        return text("__tx_index/" + (archive ? "archive-" : "") + "v" + epoch);
+    }
     public static ByteString transactionPlanKey(String id) { return text("__txplan/" + id); }
     public static ByteString transactionGcKey(String id) { return text("__txgc/" + id); }
+    public static ByteString pendingKey(String id) { return TX_PENDING_PREFIX.concat(text(id)); }
+    static ByteString archivedKey(String id) { return TX_ARCHIVE_PREFIX.concat(text(id)); }
+    public static ByteString dueKey(TransactionRecord record) {
+        String time = String.format(java.util.Locale.ROOT, "%019d", record.getDecidedAtMs());
+        return TX_DUE_PREFIX.concat(text(time + "/" + record.getPlan().getTransactionId()));
+    }
+
+    public static Mutation indexEntry(TransactionRecord record) {
+        String id = record.getPlan().getTransactionId();
+        return put(record.getFinalized() ? dueKey(record) : pendingKey(id), text(id));
+    }
     private static ByteString lockKey(ByteString key) { return text("__lock/").concat(key); }
     private static ByteString participantKey(String id) { return text("__participant/" + id); }
 
@@ -96,12 +120,12 @@ public final class TransactionEngine {
     private TransactionRecord executeHeld(TransactionPlan plan) {
         long graph = plan.getGraphId(); int coordinator = plan.getCoordinatorPart();
         ByteString key = transactionKey(plan.getTransactionId());
-        ByteString encoded = storage.get(graph, coordinator, key);
+        ByteString encoded = findRecord(graph, coordinator, plan.getTransactionId());
         if (encoded == null && fastEligible(plan) && System.currentTimeMillis() < plan.getDeadlineMs()) {
             try { return fastCommit(plan); }
             catch (ClusterException ex) {
                 if (!ex.code().equals("WRITE_CONFLICT")) throw ex;
-                encoded = storage.get(graph, coordinator, key);
+                encoded = findRecord(graph, coordinator, plan.getTransactionId());
                 if (encoded != null) {
                     TransactionRecord winner = parseRecord(encoded);
                     if (!winner.getPlan().getContentDigest().equals(plan.getContentDigest())) throw new ClusterException("REQUEST_CONFLICT", "相同事务 ID 对应不同写入计划");
@@ -114,10 +138,13 @@ public final class TransactionEngine {
             record = TransactionRecord.newBuilder().setPlan(plan).setState(TransactionState.PREPARING).build();
             try {
                 storage.write(graph, coordinator, StorageGateway.batch("tx.begin/" + plan.getTransactionId())
-                        .addConditions(StorageGateway.condition(key, null)).addMutations(put(key, record.toByteString())).build());
+                        .addConditions(StorageGateway.condition(key, null))
+                        .addConditions(StorageGateway.condition(archivedKey(plan.getTransactionId()), null))
+                        .addMutations(put(key, record.toByteString()))
+                        .addMutations(indexEntry(record)).build());
             } catch (ClusterException ex) {
                 if (!ex.code().equals("WRITE_CONFLICT")) throw ex;
-                encoded = storage.get(graph, coordinator, key);
+                encoded = findRecord(graph, coordinator, plan.getTransactionId());
             }
         }
         if (encoded != null) record = parseRecord(encoded);
@@ -145,7 +172,9 @@ public final class TransactionEngine {
         command.addConditions(StorageGateway.condition(text("__schema/generation"), plan.getGeneration() == 0 ? null : text(Long.toString(plan.getGeneration()))));
         command.addConditions(StorageGateway.condition(text("__schema/writeEpoch"), plan.getWriteEpoch() == 0 ? null : text(Long.toString(plan.getWriteEpoch()))));
         command.addConditions(StorageGateway.condition(txKey, null));
+        command.addConditions(StorageGateway.condition(archivedKey(plan.getTransactionId()), null));
         command.addMutations(put(txKey, record.toByteString()));
+        command.addMutations(indexEntry(record));
         int position = 0;
         for (ConditionalMutation change : changes) {
             ByteString expected = change.getExpectedPresent() ? change.getExpectedCell() : null;
@@ -197,7 +226,9 @@ public final class TransactionEngine {
                         .addConditions(StorageGateway.condition(gcKey, null))
                         .addMutations(put(key, summary.toByteString()))
                         .addMutations(put(planKey, complete.toByteString()))
-                        .addMutations(put(gcKey, summary.toByteString())).build());
+                        .addMutations(put(gcKey, summary.toByteString()))
+                        .addMutations(indexEntry(summary))
+                        .addMutations(Mutation.newBuilder().setKey(pendingKey(plan.getTransactionId())).setDelete(true)).build());
             } catch (ClusterException ex) { if (!ex.code().equals("WRITE_CONFLICT")) throw ex; }
             record = record(plan.getGraphId(), plan.getCoordinatorPart(), plan.getTransactionId());
         }
@@ -353,9 +384,36 @@ public final class TransactionEngine {
     }
 
     public TransactionRecord record(long graph, int coordinator, String id) {
-        ByteString value = storage.get(graph, coordinator, transactionKey(id));
+        ByteString value = findRecord(graph, coordinator, id);
         if (value == null) throw new ClusterException("TRANSACTION_UNKNOWN", "事务协调记录不可用");
         return parseRecord(value);
+    }
+
+    ByteString findRecord(long graph, int coordinator, String id) {
+        var values = storage.getMany(graph, coordinator, List.of(transactionKey(id), archivedKey(id)));
+        return values.getFirst() == null ? values.getLast() : values.getFirst();
+    }
+
+    void settlePartition(long graph, int part) {
+        boolean indexed = Boolean.getBoolean("cengyan.indexed_transaction_maintenance")
+                && TX_INDEX_COMPLETE.equals(storage.get(graph, part, indexProgressKey(false)));
+        ByteString after = ByteString.EMPTY;
+        String cursor = "";
+        try {
+            do {
+                ScanPage page = storage.scan(graph, part, indexed ? TX_PENDING_PREFIX : TX_PREFIX, after, 100, cursor);
+                cursor = page.getMore() ? page.getCursorId() : "";
+                for (var entry : page.getEntriesList()) {
+                    ByteString value = indexed ? storage.get(graph, part, transactionKey(entry.getValue().toStringUtf8())) : entry.getValue();
+                    if (value == null) continue;
+                    var record = parseRecord(value);
+                    if (!record.getFinalized()) resume(record);
+                }
+                after = page.getLastKey();
+            } while (!cursor.isEmpty());
+        } finally {
+            if (!cursor.isEmpty()) storage.closeCursor(graph, part, cursor);
+        }
     }
 
     /** A scoped MATCH must restart with the full read view before it may return or plan a write. */
@@ -366,12 +424,16 @@ public final class TransactionEngine {
     /** QueryScope 在整条查询中共享，禁止同一事务在不同分片被解释为不同状态。 */
     public final class QueryScope {
         private final long graph;
-        private final Map<String, TransactionState> decisions = new HashMap<>();
+        private static final int MAX_CACHED_DECISIONS = 4096;
+        private final Map<String, TransactionState> decisions = new LinkedHashMap<>(32, .75f, true);
         private final boolean frozen;
         private final boolean scoped;
+        private final List<String> views;
         private boolean scopedFrozen;
         public QueryScope(long graph) { this(graph, false); }
-        QueryScope(long graph, boolean scoped) { this.graph = graph; this.scoped = scoped; this.frozen = false; }
+        QueryScope(long graph, boolean scoped) {
+            this.graph = graph; this.scoped = scoped; this.frozen = false; this.views = List.of();
+        }
         /**
          * 所有数据读取前先收集协调决定，之后不再把新提交事务纳入本次读视图。
          * COMMIT 前所有参与分片已持久化 PREPARE，因此在此后读取不会出现某侧没有准备版本。
@@ -379,22 +441,29 @@ public final class TransactionEngine {
          */
         public QueryScope(long graph, int partitions) {
             this.graph = graph; this.frozen = true; this.scoped = false;
+            this.views = storage.openTransactionViews(graph, partitions);
+            if (!views.isEmpty()) {
+                PINNED_VIEWS.increment();
+                return;
+            }
             for (int part = 0; part < partitions; part++) {
                 ByteString after = ByteString.EMPTY;
                 String cursor = "";
-                do {
-                    ScanPage page = storage.scan(graph, part, TX_PREFIX, after, 256, cursor, true);
-                    FULL_VIEW_SCAN_PAGES.increment();
-                    for (var entry : page.getEntriesList()) {
-                        TransactionRecord record = parseRecord(entry.getValue());
-                        // 墓碑也保留其决定；summary 不携带完整计划，不能用参与者数量判断墓碑。
-                        StorageGateway.charge(record.getPlan().getTransactionId().length() * 2L + 96);
-                        decisions.put(record.getPlan().getTransactionId(), record.getState());
-                    }
-                    if (!page.getMore()) break;
-                    after = page.getLastKey();
-                    cursor = page.getCursorId();
-                } while (true);
+                try {
+                    do {
+                        ScanPage page = storage.scan(graph, part, TX_PREFIX, after, 256, cursor, true);
+                        cursor = page.getMore() ? page.getCursorId() : "";
+                        FULL_VIEW_SCAN_PAGES.increment();
+                        for (var entry : page.getEntriesList()) {
+                            TransactionRecord record = parseRecord(entry.getValue());
+                            StorageGateway.charge(record.getPlan().getTransactionId().length() * 2L + 96);
+                            decisions.put(record.getPlan().getTransactionId(), record.getState());
+                        }
+                        after = page.getLastKey();
+                    } while (!cursor.isEmpty());
+                } finally {
+                    if (!cursor.isEmpty()) storage.closeCursor(graph, part, cursor);
+                }
             }
         }
 
@@ -412,7 +481,7 @@ public final class TransactionEngine {
         }
 
         synchronized void prefetch(List<ByteString> cells) {
-            if (!scoped || scopedFrozen) return;
+            if (views.isEmpty() && (!scoped || scopedFrozen)) return;
             var missing = new LinkedHashMap<String, Integer>();
             for (ByteString cell : cells) {
                 if (cell == null) continue;
@@ -429,9 +498,54 @@ public final class TransactionEngine {
             missing.forEach((id, part) -> partitions.computeIfAbsent(part, ignored -> new ArrayList<>()).add(id));
             for (var entry : partitions.entrySet()) {
                 var ids = entry.getValue();
-                var records = storage.getMany(graph, entry.getKey(), ids.stream().map(TransactionEngine::transactionKey).toList());
-                for (int i = 0; i < ids.size(); i++) decisions.put(ids.get(i), scopedDecision(ids.get(i), records.get(i)));
+                int coordinator = entry.getKey();
+                var records = storage.getMany(graph, coordinator, ids.stream().map(TransactionEngine::transactionKey).toList(), view(coordinator));
+                if (!views.isEmpty()) PINNED_DECISION_READS.add(ids.size());
+                for (int i = 0; i < ids.size(); i++) {
+                    String id = ids.get(i);
+                    if (views.isEmpty()) decisions.put(id, scopedDecision(id, records.get(i)));
+                    else rememberPinned(id, pinnedDecision(records.get(i)));
+                }
             }
+        }
+
+        private String view(int coordinator) {
+            if (views.isEmpty()) return "";
+            if (coordinator < 0 || coordinator >= views.size()) throw new ClusterException("CORRUPT_DATA", "事务协调分片越界");
+            return views.get(coordinator);
+        }
+
+        private TransactionState rememberPinned(String id, TransactionState state) {
+            if (decisions.size() == MAX_CACHED_DECISIONS) {
+                var oldest = decisions.keySet().iterator();
+                oldest.next(); oldest.remove();
+            } else StorageGateway.charge(336); // bounded cache slot, including its maximum ID length
+            decisions.put(id, state);
+            return state;
+        }
+
+        private TransactionState pinnedDecision(ByteString value) {
+            if (value == null) return TransactionState.UNRECOGNIZED; // transaction began after this coordinator's snapshot
+            var state = parseRecord(value).getState();
+            if (state == TransactionState.UNRECOGNIZED) throw new ClusterException("CORRUPT_DATA", "事务决定类型无效");
+            return state;
+        }
+
+        private TransactionState findDecision(CellVersion version) {
+            String id = version.getTransactionId();
+            TransactionState known = decisions.get(id);
+            if (known != null) return known;
+            int coordinator = version.getCoordinatorPart();
+            if (!views.isEmpty()) {
+                PINNED_DECISION_READS.increment();
+                ByteString record = storage.getMany(graph, coordinator, List.of(transactionKey(id)), view(coordinator)).getFirst();
+                return rememberPinned(id, pinnedDecision(record));
+            }
+            if (scopedFrozen) throw new ScopedReadChanged();
+            TransactionState state = scoped ? scopedDecision(id, storage.get(graph, coordinator, transactionKey(id)))
+                    : frozen ? TransactionState.PREPARING : record(graph, coordinator, id).getState();
+            decisions.put(id, state);
+            return state;
         }
 
         private TransactionState scopedDecision(String id, ByteString value) {
@@ -449,11 +563,7 @@ public final class TransactionEngine {
             for (int i = versions.size() - 1; i >= 0; i--) {
                 CellVersion version = versions.get(i);
                 if (version.getBaseline()) return version.getDeleted() ? null : version.getValue();
-                TransactionState state = decisions.computeIfAbsent(version.getTransactionId(), id -> {
-                    if (scopedFrozen) throw new ScopedReadChanged();
-                    if (scoped) return scopedDecision(id, storage.get(graph, version.getCoordinatorPart(), transactionKey(id)));
-                    return frozen ? TransactionState.PREPARING : record(graph, version.getCoordinatorPart(), id).getState();
-                });
+                TransactionState state = findDecision(version);
                 // 普通边补偿允许准备中的已写版本可见，原子批次则仍只接受 COMMITTED。
                 if (version.getCompensation() && state == TransactionState.PREPARING) {
                     if (scoped) throw new ScopedReadChanged();

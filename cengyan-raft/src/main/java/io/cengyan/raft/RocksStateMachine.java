@@ -10,6 +10,7 @@ import io.cengyan.protocol.proto.ClusterProtocol.KeyValue;
 import io.cengyan.protocol.proto.ClusterProtocol.VersionedCell;
 import io.cengyan.protocol.proto.ClusterProtocol.Entity;
 import io.cengyan.protocol.proto.ClusterProtocol.TransactionRecord;
+import io.cengyan.protocol.proto.ClusterProtocol.TransactionReadView;
 import io.cengyan.protocol.proto.ClusterProtocol.BatchValues;
 import io.cengyan.protocol.IndexFamilyName;
 import org.apache.ratis.protocol.Message;
@@ -87,8 +88,11 @@ public final class RocksStateMachine extends BaseStateMachine {
     private volatile ImportStaging imports;
     private boolean rebuildOnly;
     private record ScanCursor(Snapshot snapshot, ByteString query, long expiresAt, ByteString lastKey) { }
+    private static final ByteString TRANSACTION_VIEW = ByteString.copyFromUtf8("transaction-read-view");
+    private static final ByteString TRANSACTION_RECORD_PREFIX = ByteString.copyFromUtf8("__tx/");
     /** 扫描游标表。只在登记、取用、归还游标时短暂加锁；翻页读取本身不持有这把锁。 */
     private final java.util.Map<String, ScanCursor> scans = new java.util.HashMap<>();
+    private final java.util.Set<String> closingViews = new java.util.HashSet<>();
     /** 正在翻页的游标。过期清理不会释放它们的快照。 */
     private final Set<String> busyScans = new HashSet<>();
     private volatile Map<String, Long> lastUsage = Map.of();
@@ -603,6 +607,9 @@ public final class RocksStateMachine extends BaseStateMachine {
         try {
             if (dropping || db == null) throw new IOException("图空间已删除");
             var key = ReadKey.parseFrom(request.getContent().toByteArray());
+            if (key.getOpenTransactionView() || key.getCloseTransactionView() || key.getReadTransactionView()) {
+                return CompletableFuture.completedFuture(message(transactionView(key)));
+            }
             if (key.getEntityCounts()) {
                 return CompletableFuture.completedFuture(message(EntityCountStore.read(db, key.getCountsGeneration()).toByteArray()));
             }
@@ -645,7 +652,9 @@ public final class RocksStateMachine extends BaseStateMachine {
                 ByteString queryIdentity = key.toBuilder().clearAfterKey().clearCursorId().clearScanId().clearLimit().clearMaxBytes().build().toByteString();
                 ScanCursor cursor;
                 if (cursorId.isEmpty()) {
-                    if (!key.getAfterKey().isEmpty()) throw new IOException("续扫必须携带有效快照游标");
+                    if (!key.getAfterKey().isEmpty() && !(key.getResumeTransactionIndex()
+                            && maintenanceIndexPrefix(key.getKey())
+                            && key.getAfterKey().startsWith(key.getKey()))) throw new IOException("续扫必须携带有效快照游标");
                     cursorId = key.getScanId().isBlank() ? UUID.randomUUID().toString() : key.getScanId();
                     cursor = new ScanCursor(db.getSnapshot(), queryIdentity, now + java.util.concurrent.TimeUnit.SECONDS.toNanos(30), ByteString.EMPTY);
                     openScan(cursorId, cursor);
@@ -1240,10 +1249,76 @@ public final class RocksStateMachine extends BaseStateMachine {
         familyOptions.clear();
         if (options != null) { options.close(); options = null; }
     }
+    private byte[] transactionView(ReadKey read) throws IOException, RocksDBException {
+        long now = System.nanoTime();
+        sweepScans(now);
+        if (read.getOpenTransactionView()) {
+            String id = read.getScanId();
+            long ttl = read.getTransactionViewTtlMs();
+            if (id.isBlank() || ttl <= 0 || ttl > java.util.concurrent.TimeUnit.MINUTES.toMillis(30)) {
+                throw new IOException("事务读取视图期限或标识无效");
+            }
+            synchronized (scans) {
+                if (scans.size() >= 128 || scans.containsKey(id)) return TransactionReadView.getDefaultInstance().toByteArray();
+                scans.put(id, new ScanCursor(db.getSnapshot(), TRANSACTION_VIEW,
+                        now + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(ttl), ByteString.EMPTY));
+            }
+            return TransactionReadView.newBuilder().setId(id).build().toByteArray();
+        }
+        String id = read.getCursorId();
+        if (read.getCloseTransactionView()) {
+            synchronized (scans) {
+                ScanCursor cursor = scans.get(id);
+                if (cursor != null && cursor.query().equals(TRANSACTION_VIEW)) {
+                    if (busyScans.contains(id)) closingViews.add(id);
+                    else releaseScan(id);
+                }
+            }
+            return TransactionReadView.getDefaultInstance().toByteArray();
+        }
+        ScanCursor cursor = acquireScan(id);
+        if (cursor == null) return BatchValues.newBuilder().setTransactionViewExpired(true).build().toByteArray();
+        try {
+            if (!cursor.query().equals(TRANSACTION_VIEW)) {
+                return BatchValues.newBuilder().setTransactionViewExpired(true).build().toByteArray();
+            }
+            if (read.getKeysCount() > 256) throw new IOException("事务决定每批最多读取 256 个键");
+            var values = BatchValues.newBuilder();
+            try (ReadOptions options = new ReadOptions().setSnapshot(cursor.snapshot())) {
+                for (ByteString key : read.getKeysList()) {
+                    if (!key.startsWith(TRANSACTION_RECORD_PREFIX)) throw new IOException("事务视图只支持事务决定点读");
+                    byte[] value = db.get(options, namespace(PHYSICAL_NAMESPACE, key.toByteArray()));
+                    var found = StoredValue.newBuilder().setFound(value != null);
+                    if (value != null) {
+                        // Keep batches bounded even when an unfinished transaction has a large participant plan.
+                        int state = TransactionRecord.parseFrom(value).getStateValue();
+                        found.setValue(TransactionRecord.newBuilder().setStateValue(state).build().toByteString());
+                    }
+                    values.addValues(found);
+                }
+            }
+            return values.build().toByteArray();
+        } finally {
+            finishScan(id, cursor);
+        }
+    }
+
+    private static boolean maintenanceIndexPrefix(ByteString prefix) {
+        return prefix.equals(TRANSACTION_RECORD_PREFIX) || prefix.equals(ByteString.copyFromUtf8("__tx_pending/"))
+                || prefix.equals(ByteString.copyFromUtf8("__tx_due/"));
+    }
+
+    public void expireReadViews() {
+        dbLock.readLock().lock();
+        try { sweepScans(System.nanoTime()); }
+        finally { dbLock.readLock().unlock(); }
+    }
+
     /** 调用方持有 {@code scans} 的锁，或者已经独占数据库（关闭时）。 */
     private void releaseScan(String id) {
         ScanCursor cursor = scans.remove(id);
         busyScans.remove(id);
+        closingViews.remove(id);
         if (cursor != null && db != null) db.releaseSnapshot(cursor.snapshot());
     }
 
@@ -1273,7 +1348,7 @@ public final class RocksStateMachine extends BaseStateMachine {
     private void finishScan(String id, ScanCursor next) {
         synchronized (scans) {
             busyScans.remove(id);
-            if (next == null) releaseScan(id);
+            if (next == null || closingViews.contains(id)) releaseScan(id);
             else scans.put(id, next);
         }
     }
