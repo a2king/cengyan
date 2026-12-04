@@ -581,9 +581,9 @@ function LoginPage({ api, clusterApi, clusterManaged, onLogin }: { api: CengyanA
           </Form>
         </Card> : <Card className="login-card" bordered={false}>
           <div className="login-card-head"><div className="soft-icon"><KeyRound size={19} /></div><div><Title level={3}>登录到 Studio</Title><Text type="secondary">使用图数据库账号连接{clusterManaged ? '；数据库不可用时 root 仍可登录进入集群管理' : ''}</Text></div></div>
-          <Form form={form} layout="vertical" initialValues={{ user: 'root', password: 'cengyan' }} onFinish={(values) => void login(values)}>
-            <Form.Item name="user" label="用户名" rules={[{ required: true, message: '请输入用户名' }]}><Input size="large" prefix={<CircleUserRound size={17} />} autoComplete="username" /></Form.Item>
-            <Form.Item name="password" label="密码" rules={[{ required: true, message: '请输入密码' }]}><Input.Password size="large" prefix={<KeyRound size={17} />} autoComplete="current-password" /></Form.Item>
+          <Form form={form} layout="vertical" autoComplete="off" onFinish={(values) => void login(values)}>
+            <Form.Item name="user" label="用户名" rules={[{ required: true, message: '请输入用户名' }]}><Input size="large" prefix={<CircleUserRound size={17} />} autoComplete="off" /></Form.Item>
+            <Form.Item name="password" label="密码" rules={[{ required: true, message: '请输入密码' }]}><Input.Password size="large" prefix={<KeyRound size={17} />} autoComplete="off" /></Form.Item>
             <Alert
               className={error ? 'login-status' : 'login-status is-empty'}
               type={error.startsWith('连接正常') ? 'success' : 'error'}
@@ -1209,6 +1209,7 @@ function RunningQueries({ api, inflight }: { api: CengyanApi; inflight: string }
 }
 
 type ScriptResult = { statement: string; response: QueryResponse; elapsedMs: number };
+type QueryWarning = { id: number; message: string; showInResults: boolean };
 
 function GqlPage({ api, graph, canWrite, blocked, active, graphMaxNodes, tableMaxNodes, onGraphChanged, onInflight }: { api: CengyanApi; graph: string; canWrite: boolean; blocked: boolean; active: boolean; graphMaxNodes: number; tableMaxNodes: number; onGraphChanged: (name: string) => void; onInflight: (query: string) => void }) {
   const { notification: notificationApi } = AntApp.useApp();
@@ -1217,7 +1218,7 @@ function GqlPage({ api, graph, canWrite, blocked, active, graphMaxNodes, tableMa
     return saved === LEGACY_SAMPLE_QUERY ? DEFAULT_QUERY : saved;
   });
   const [result, setResult] = useState<ScriptResult[] | null>(null);
-  const [queryError, setQueryError] = useState('');
+  const [warnings, setWarnings] = useState<QueryWarning[]>([]);
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState('');
   const [editorReady, setEditorReady] = useState(false);
@@ -1225,15 +1226,33 @@ function GqlPage({ api, graph, canWrite, blocked, active, graphMaxNodes, tableMa
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const runQueryRef = useRef<() => void>(() => {});
   const exportingRef = useRef(false);
-  const reportQueryError = (text: string) => {
-    notificationApi.error({
-      title: '查询失败',
-      description: text,
-      placement: 'topRight',
-      duration: false,
-      closable: true,
-    });
+  const nextWarningId = useRef(0);
+  const visibleWarning = warnings[0];
+  const reportQueryError = (message: string, showInResults = false) => {
+    const warning = { id: ++nextWarningId.current, message, showInResults };
+    setWarnings((pending) => [...pending, warning]);
   };
+  useEffect(() => {
+    if (!visibleWarning) return;
+    const key = `gql-warning-${visibleWarning.id}`;
+    let current = true;
+    notificationApi.error({
+      key,
+      title: '查询失败',
+      description: visibleWarning.message,
+      placement: 'topRight',
+      duration: 10,
+      pauseOnHover: false,
+      closable: true,
+      onClose: () => {
+        if (current) setWarnings((pending) => pending[0] === visibleWarning ? pending.slice(1) : pending);
+      },
+    });
+    return () => {
+      current = false;
+      notificationApi.destroy(key);
+    };
+  }, [notificationApi, visibleWarning]);
   const runQuery = async () => {
     if (blocked) return;
     if (exportingRef.current || exporting) return;
@@ -1241,7 +1260,6 @@ function GqlPage({ api, graph, canWrite, blocked, active, graphMaxNodes, tableMa
     if (!graph) { reportQueryError('请先在右上角选择图空间'); return; }
     const statements = [text.trim()];
     if (!statements[0]) { reportQueryError('GQL 语句不能为空'); return; }
-    setQueryError('');
     setRunning(true);
     onInflight(text.trim());
     const done: ScriptResult[] = [];
@@ -1250,7 +1268,6 @@ function GqlPage({ api, graph, canWrite, blocked, active, graphMaxNodes, tableMa
        const response = await api.query(text, 30000);
        done.push({ statement: text.trim(), response, elapsedMs: Number(response.elapsedMs ?? 0) });
        setResult([...done]);
-       setQueryError('');
       // 只认单独成句的 USE g / SESSION SET GRAPH g；USE g MATCH ... 只对那一条生效，不切换当前图。
       const uses = [...text.matchAll(/(?:^|;)\s*(?:USE|SESSION\s+SET\s+(?:PROPERTY\s+)?GRAPH)\s+([\p{L}_][\p{L}\p{N}_]*)\s*(?=;|$)/giu)];
       if (uses.length) onGraphChanged(uses[uses.length - 1][1]);
@@ -1258,8 +1275,7 @@ function GqlPage({ api, graph, canWrite, blocked, active, graphMaxNodes, tableMa
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : '查询失败';
       setResult(null);
-      setQueryError(message);
-      reportQueryError(message);
+      reportQueryError(message, true);
     } finally {
       setRunning(false);
       setProgress('');
@@ -1305,11 +1321,13 @@ function GqlPage({ api, graph, canWrite, blocked, active, graphMaxNodes, tableMa
   const editorMount: OnMount = (editor) => { editorRef.current = editor; editor.addCommand(2048 | 3, () => { runQueryRef.current(); }); };
   useEffect(() => { let live = true; void import('./monaco').then(() => { if (live) setEditorReady(true); }); return () => { live = false; }; }, []);
   useEffect(() => { if (active) editorRef.current?.layout(); }, [active]);
-  return <div className="query-page"><Row gutter={[18, 18]}><Col span={24}><Card className="editor-card" bordered={false}><div className="editor-toolbar"><div className="editor-file"><Tag color="geekblue">GQL</Tag></div><Button type="text" size="small" icon={<Trash2 size={14} />} onClick={() => { setQuery(''); editorRef.current?.setValue(''); }}>清空</Button></div>{editorReady ? <Editor height="350px" language="gql" theme="vs" value={query} onChange={(value) => setQuery(value || '')} onMount={editorMount} options={{ minimap: { enabled: false }, fontSize: 13, lineNumbers: 'on', lineNumbersMinChars: 3, lineDecorationsWidth: 8, padding: { top: 14, bottom: 14 }, scrollBeyondLastLine: false, wordWrap: 'on', roundedSelection: false, automaticLayout: true, tabSize: 2 }} /> : <div className="editor-pending">正在打开编辑器…</div>}{blocked && <Alert type="warning" showIcon message="索引重建中，暂时不能提交 GQL。" />}<div className="editor-footer"><Text type="secondary">{progress || '多条语句用分号分隔，服务端顺序执行并返回最后一条 · Ctrl + Enter'}</Text><Space size={8}>{canWrite && <Tag color="green">读写权限</Tag>}<Button type="primary" icon={<Code2 size={15} />} onClick={() => void runQuery()} loading={running} disabled={!graph || exporting || blocked}>执行查询 <Text className="shortcut">Ctrl ↵</Text></Button></Space></div></Card>{(result || running || queryError) && <ScriptResults api={api} results={result || []} graphMaxNodes={graphMaxNodes} tableMaxNodes={tableMaxNodes} loading={running} error={queryError} exporting={exporting} onExport={() => void exportCsv()} />}</Col></Row></div>;
+  return <div className="query-page"><Row gutter={[18, 18]}><Col span={24}><Card className="editor-card" bordered={false}><div className="editor-toolbar"><div className="editor-file"><Tag color="geekblue">GQL</Tag></div><Button type="text" size="small" icon={<Trash2 size={14} />} onClick={() => { setQuery(''); editorRef.current?.setValue(''); }}>清空</Button></div>{editorReady ? <Editor height="350px" language="gql" theme="vs" value={query} onChange={(value) => setQuery(value || '')} onMount={editorMount} options={{ minimap: { enabled: false }, fontSize: 13, lineNumbers: 'on', lineNumbersMinChars: 3, lineDecorationsWidth: 8, padding: { top: 14, bottom: 14 }, scrollBeyondLastLine: false, wordWrap: 'on', roundedSelection: false, automaticLayout: true, tabSize: 2 }} /> : <div className="editor-pending">正在打开编辑器…</div>}{blocked && <Alert type="warning" showIcon message="索引重建中，暂时不能提交 GQL。" />}<div className="editor-footer"><Text type="secondary">{progress || '多条语句用分号分隔，服务端顺序执行并返回最后一条 · Ctrl + Enter'}</Text><Space size={8}>{canWrite && <Tag color="green">读写权限</Tag>}<Button type="primary" icon={<Code2 size={15} />} onClick={() => void runQuery()} loading={running} disabled={!graph || exporting || blocked}>执行查询 <Text className="shortcut">Ctrl ↵</Text></Button></Space></div></Card>{visibleWarning?.showInResults && <Card className="result-card result-error-card" bordered={false}>
+    <Alert type="error" showIcon message="查询失败" description={visibleWarning.message} />
+  </Card>}
+  {(result || running) && <ScriptResults api={api} results={result || []} graphMaxNodes={graphMaxNodes} tableMaxNodes={tableMaxNodes} loading={running} exporting={exporting} onExport={() => void exportCsv()} />}</Col></Row></div>;
 }
 
-function ScriptResults({ api, results, loading, error, graphMaxNodes, tableMaxNodes, exporting, onExport }: { api: CengyanApi; results: ScriptResult[]; loading: boolean; error?: string; graphMaxNodes: number; tableMaxNodes: number; exporting: boolean; onExport: () => void }) {
-  if (error) return <Card className="result-card result-error-card" bordered={false}><Alert type="error" showIcon message="查询失败" description={error} /></Card>;
+function ScriptResults({ api, results, loading, graphMaxNodes, tableMaxNodes, exporting, onExport }: { api: CengyanApi; results: ScriptResult[]; loading: boolean; graphMaxNodes: number; tableMaxNodes: number; exporting: boolean; onExport: () => void }) {
   if (!results.length) return <Card className="result-card" bordered={false}><div className="result-card-loading-placeholder" /><div className="result-card-loading-overlay"><Spin description="查询中..." size="small"><div className="result-card-loading-content" /></Spin></div></Card>;
   if (results.length === 1) return <QueryResult api={api} response={results[0].response} elapsedMs={results[0].elapsedMs} graphMaxNodes={graphMaxNodes} tableMaxNodes={tableMaxNodes} loading={loading} exporting={exporting} onExport={onExport} />;
   return <>{results.map((item, index) => <div className="script-result" key={`${index}-${item.statement}`}><div className="script-result-label"><Text type="secondary">第 {index + 1} 条 · {item.elapsedMs} ms</Text><pre>{item.statement}</pre></div><QueryResult api={api} response={item.response} elapsedMs={item.elapsedMs} graphMaxNodes={graphMaxNodes} tableMaxNodes={tableMaxNodes} loading={loading && index === results.length - 1} exporting={exporting} onExport={onExport} /></div>)}</>;

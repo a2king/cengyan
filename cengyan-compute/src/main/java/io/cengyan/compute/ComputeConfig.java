@@ -14,6 +14,8 @@ public record ComputeConfig(String clusterId, String nodeId, InetSocketAddress c
                              int resultMaxRows, int resultMaxBytes, String rootPassword, long authCacheTtlMs,
                              long raftRpcTimeoutMinMs, long raftRpcTimeoutMaxMs,
                              long raftFirstElectionTimeoutMinMs, long raftFirstElectionTimeoutMaxMs) {
+    private static final int MAX_RESULT_BYTES = 128 * 1024 * 1024;
+
     public ComputeConfig(String clusterId, String nodeId, InetSocketAddress client, InetSocketAddress rpc,
                          InetSocketAddress raft, Path directory, List<Peer> members, List<InetSocketAddress> storageSeeds,
                          int slots, int queueCapacity, long queueTimeoutMs, long executionTimeoutMs,
@@ -45,7 +47,7 @@ public record ComputeConfig(String clusterId, String nodeId, InetSocketAddress c
                 || rootPassword == null || rootPassword.isEmpty() || client.getPort() < 1 || rpc.getPort() < 1 || raft.getPort() < 1
                 || slots < 1 || traversalThreads < 1 || traversalThreads > 64 || duckdbThreads < 1 || duckdbThreads > 64
                 || queueCapacity < 1 || queueTimeoutMs < 1 || executionTimeoutMs < 1 || queryMemory < 1 || nodeMemory < queryMemory
-                || queryDisk < 1 || nodeDisk < queryDisk || resultMaxRows < 1 || resultMaxBytes < 1024 || resultMaxBytes > 64 * 1024 * 1024
+                || queryDisk < 1 || nodeDisk < queryDisk || resultMaxRows < 1 || resultMaxBytes < 1024 || resultMaxBytes > MAX_RESULT_BYTES
                  || executionTimeoutMs > 1800000
                  || authCacheTtlMs < 1000 || authCacheTtlMs > TimeUnit.HOURS.toMillis(24)
                  || raftRpcTimeoutMinMs < 1 || raftRpcTimeoutMaxMs < raftRpcTimeoutMinMs
@@ -84,7 +86,7 @@ public record ComputeConfig(String clusterId, String nodeId, InetSocketAddress c
                 (int) number(p, "query_duckdb_threads", 2), (int) number(p, "queue_capacity", 128), number(p, "queue_timeout_ms", 30000),
                 number(p, "max_execution_time_ms", 1800000), number(p, "query_memory_bytes", 67108864), number(p, "node_memory_bytes", 536870912),
                 number(p, "query_temp_bytes", 1073741824), number(p, "node_temp_bytes", 8589934592L),
-                 (int) number(p, "result_max_rows", 100000), (int) number(p, "result_max_bytes", 16777216), required(p, "root_password"),
+                 (int) number(p, "result_max_rows", 100000), Math.toIntExact(number(p, "result_max_bytes", 16777216)), required(p, "root_password"),
                   number(p, "auth_cache_ttl_ms", 30_000),
                   number(p, "raft_rpc_timeout_min_ms", 600), number(p, "raft_rpc_timeout_max_ms", 1200),
                   number(p, "raft_first_election_timeout_min_ms", 0), number(p, "raft_first_election_timeout_max_ms", 0));

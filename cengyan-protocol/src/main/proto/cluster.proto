@@ -139,7 +139,15 @@ message ReadKey {
   // 分片已提交实体计数，只读取元数据，不扫描实体或构造事务读视图。
   bool entity_counts = 14;
   uint64 counts_generation = 15;
+  // A transaction view is owned by one replica and never resumed on a different replica.
+  bool open_transaction_view = 16;
+  bool close_transaction_view = 17;
+  bool read_transaction_view = 18;
+  uint64 transaction_view_ttl_ms = 19;
+  // Maintenance migration starts a fresh snapshot after an already processed key.
+  bool resume_transaction_index = 20;
 }
+message TransactionReadView { string id = 1; }
 message EntityTypeCount { bool node = 1; string type = 2; uint64 count = 3; }
 message EntityCounts {
   uint32 format_version = 1;
@@ -148,7 +156,7 @@ message EntityCounts {
   uint64 total_edges = 4;
   repeated EntityTypeCount types = 5;
 }
-message BatchValues { repeated StoredValue values = 1; }
+message BatchValues { repeated StoredValue values = 1; bool transaction_view_expired = 2; }
 message PropertyEquals { string property = 1; Value expected = 2; }
 message KeyValue { bytes key = 1; bytes value = 2; }
 message ScanPage { repeated KeyValue entries = 1; bytes last_key = 2; bool more = 3; string cursor_id = 4; }

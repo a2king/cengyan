@@ -59,8 +59,27 @@ public final class StorageGateway implements AutoCloseable {
         final java.util.concurrent.atomic.AtomicLong charged = new java.util.concurrent.atomic.AtomicLong();
         final long deadline;
         final java.util.function.Supplier<SchemaLease> lease;
+        final ViewCleanup views;
         RequestBudget(long memory, java.util.function.BooleanSupplier canceled, long deadline, java.util.function.Supplier<SchemaLease> lease) {
+            this(memory, canceled, deadline, lease, new ViewCleanup());
+        }
+        RequestBudget(long memory, java.util.function.BooleanSupplier canceled, long deadline,
+                      java.util.function.Supplier<SchemaLease> lease, ViewCleanup views) {
             this.memory = memory; this.canceled = canceled; this.deadline = deadline; this.lease = lease;
+            this.views = views;
+        }
+    }
+    private static final class ViewCleanup {
+        private final List<Runnable> actions = new ArrayList<>();
+        private boolean closed;
+        synchronized void add(Runnable action) {
+            if (closed) action.run();
+            else actions.add(action);
+        }
+        synchronized void close() {
+            closed = true;
+            actions.forEach(Runnable::run);
+            actions.clear();
         }
     }
     public static AutoCloseable budget(long memory, java.util.function.BooleanSupplier canceled) {
@@ -72,8 +91,12 @@ public final class StorageGateway implements AutoCloseable {
     public static AutoCloseable budget(long memory, java.util.function.BooleanSupplier canceled, long deadline,
                                        java.util.function.Supplier<SchemaLease> lease) {
         RequestBudget previous = CURRENT.get();
-        CURRENT.set(new RequestBudget(memory, canceled, deadline, lease));
-        return () -> { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); };
+        var budget = new RequestBudget(memory, canceled, deadline, lease);
+        CURRENT.set(budget);
+        return () -> {
+            try { budget.views.close(); }
+            finally { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); }
+        };
     }
 
     /** Bound temporary discovery reads while preserving the request's deadline, cancellation and schema lease. */
@@ -81,7 +104,7 @@ public final class StorageGateway implements AutoCloseable {
         RequestBudget parent = CURRENT.get();
         if (parent == null) return read.get();
         long allowance = Math.min(memory, Math.max(0, parent.memory - parent.charged.get()) / 4);
-        CURRENT.set(new RequestBudget(allowance, parent.canceled, parent.deadline, parent.lease));
+        CURRENT.set(new RequestBudget(allowance, parent.canceled, parent.deadline, parent.lease, parent.views));
         try { return read.get(); }
         finally { CURRENT.set(parent); }
     }
@@ -295,18 +318,22 @@ public final class StorageGateway implements AutoCloseable {
     private RpcResponse callUntil(long graph, int part, String method, String requestId, ByteString body, long deadline) {
         Partition partition = new Partition(graph, part);
         String continuingCursor = "", openingScan = "";
+        boolean transactionView = false;
         if (method.equals("kv.read")) {
             try {
                 ReadKey read = ReadKey.parseFrom(body);
                 continuingCursor = read.getCursorId();
                 openingScan = read.getScanId();
+                transactionView = read.getReadTransactionView();
             } catch (com.google.protobuf.InvalidProtocolBufferException ex) { throw new ClusterException("INVALID_ARGUMENT", "读取请求编码无效", ex); }
         }
         boolean pinned = !continuingCursor.isBlank();
+        String cursorError = transactionView ? "TRANSACTION_VIEW_EXPIRED" : "QUERY_CANCELED";
+        String cursorMessage = transactionView ? "事务读视图所属副本已不可用，请重试查询" : "分片扫描游标所属连接已失效";
         Route route = graph > 0 && !pinned ? refreshRoute(partition, deadline, false, null) : null;
         List<InetSocketAddress> candidates = route == null ? seeds : route.members();
         InetSocketAddress address = pinned ? cursorOwners.get(continuingCursor) : leaders.getOrDefault(partition, candidates.getFirst());
-        if (address == null) throw new ClusterException("QUERY_CANCELED", "分片扫描游标所属连接已失效");
+        if (address == null) throw new ClusterException(cursorError, cursorMessage);
         Set<InetSocketAddress> visited = new HashSet<>();
         Throwable last = null;
         // Leader Hint 失效时允许有限跳转；实际等待仍严格受本次请求 deadline 约束。
@@ -329,6 +356,9 @@ public final class StorageGateway implements AutoCloseable {
                 submitted = true;
                 pendingCall = client.call(request, Duration.ofNanos(remaining));
                 RpcResponse response = pendingCall.get(remaining, TimeUnit.NANOSECONDS);
+                if (transactionView && Set.of("NOT_LEADER", "GROUP_UNAVAILABLE", "REPLICA_UNTRUSTED").contains(response.getCode())) {
+                    throw new ClusterException(cursorError, cursorMessage);
+                }
                 if (response.getCode().equals("REPLICA_UNTRUSTED") && !response.hasLeaderHint()) {
                     throw new ClusterException(response.getCode(), response.getMessage());
                 }
@@ -388,6 +418,7 @@ public final class StorageGateway implements AutoCloseable {
                     catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new ClusterException("QUERY_CANCELED", "Storage 调用已取消", interrupted); }
                     continue;
                 }
+                if (transactionView) throw new ClusterException(cursorError, cursorMessage, ex);
                 throw new ClusterException("FAILED", "Storage 响应中断，写入状态可能未知；method=" + method
                         + " graph=" + graph + " part=" + part + " requestId=" + requestId
                         + " bodyBytes=" + body.size() + " cause=" + cause.getClass().getSimpleName()
@@ -395,7 +426,7 @@ public final class StorageGateway implements AutoCloseable {
             } catch (ClusterException ex) {
                 throw ex;
             } catch (RuntimeException ex) {
-                if (pinned) throw new ClusterException("QUERY_CANCELED", "扫描连接不可用，不重新扫描", ex);
+                if (pinned) throw new ClusterException(cursorError, cursorMessage, ex);
                 if (submitted && !method.equals("kv.read")) {
                     throw new ClusterException("FAILED", "Storage 提交后发生异常，写入状态可能未知，不自动重放", ex);
                 }
@@ -450,18 +481,69 @@ public final class StorageGateway implements AutoCloseable {
         }
     }
     public List<ByteString> getMany(long graph, int part, List<ByteString> keys) {
+        return getMany(graph, part, keys, "");
+    }
+
+    List<ByteString> getMany(long graph, int part, List<ByteString> keys, String transactionView) {
         if (keys.isEmpty()) return List.of();
         List<ByteString> result = new ArrayList<>();
         for (int offset = 0; offset < keys.size(); offset += 256) {
             List<ByteString> batch = keys.subList(offset, Math.min(offset + 256, keys.size()));
             try {
+                var read = ReadKey.newBuilder().addAllKeys(batch);
+                if (!transactionView.isEmpty()) read.setReadTransactionView(true).setCursorId(transactionView);
                 BatchValues values = BatchValues.parseFrom(call(graph, part, "kv.read", "",
-                        ReadKey.newBuilder().addAllKeys(batch).build().toByteString(), Duration.ofSeconds(15)).getBody());
+                        read.build().toByteString(), Duration.ofSeconds(15)).getBody());
+                if (values.getTransactionViewExpired()) throw new ClusterException("TRANSACTION_VIEW_EXPIRED", "事务读视图已失效，请重试查询");
                 if (values.getValuesCount() != batch.size()) throw new ClusterException("PROTOCOL_ERROR", "批量读响应数量不匹配");
                 for (StoredValue value : values.getValuesList()) result.add(value.getFound() ? value.getValue() : null);
             } catch (com.google.protobuf.InvalidProtocolBufferException ex) { throw new ClusterException("PROTOCOL_ERROR", "批量读响应损坏", ex); }
         }
         return result;
+    }
+
+    List<String> openTransactionViews(long graph, int partitions) {
+        RequestBudget budget = CURRENT.get();
+        if (budget == null || !Boolean.getBoolean("cengyan.transaction_read_views")) return List.of();
+        List<java.util.function.Supplier<String>> tasks = new ArrayList<>(partitions);
+        for (int partition = 0; partition < partitions; partition++) {
+            int part = partition;
+            tasks.add(() -> openTransactionView(graph, part, budget));
+        }
+        return parallel(tasks);
+    }
+
+    private String openTransactionView(long graph, int part, RequestBudget budget) {
+        String id = UUID.randomUUID().toString();
+        long ttl = Math.max(1, remaining(Duration.ofMinutes(30)).toMillis());
+        try {
+            var read = ReadKey.newBuilder().setOpenTransactionView(true).setScanId(id).setTransactionViewTtlMs(ttl).build();
+            var reply = call(graph, part, "kv.read", "", read.toByteString(), Duration.ofSeconds(15));
+            var opened = TransactionReadView.parseFrom(reply.getBody());
+            if (!id.equals(opened.getId())) {
+                cursorOwners.remove(id);
+                throw new ClusterException("TRANSACTION_VIEW_UNAVAILABLE", "Storage 不支持固定事务读视图或资源已满");
+            }
+            SchemaLease lease = budget.lease.get();
+            budget.views.add(() -> closeTransactionView(graph, part, id, lease));
+            return id;
+        } catch (com.google.protobuf.InvalidProtocolBufferException ex) {
+            cursorOwners.remove(id);
+            throw new ClusterException("TRANSACTION_VIEW_UNAVAILABLE", "Storage 未返回事务读视图", ex);
+        }
+    }
+
+    private void closeTransactionView(long graph, int part, String id, SchemaLease lease) {
+        InetSocketAddress address = cursorOwners.remove(id);
+        if (address == null) return;
+        RpcClient client = connections.get(address);
+        if (client == null || !client.isActive()) return;
+        var context = RequestContext.newBuilder().setClusterId(cluster).setGraphId(graph).setPartId(part).setRemainingTimeoutMs(2000);
+        if (lease != null) context.setSchemaLease(lease).setLeaseId(lease.getLeaseId()).setSchemaVersion(lease.getSchemaVersion());
+        var read = ReadKey.newBuilder().setCloseTransactionView(true).setCursorId(id).build();
+        var request = RpcRequest.newBuilder().setContext(context).setMethod("kv.read").setBody(read.toByteString()).build();
+        try { client.call(request, Duration.ofSeconds(2)); }
+        catch (RuntimeException ignored) { /* The replica also expires abandoned views. */ }
     }
     public ScanPage scan(long graph, int part, ByteString prefix, ByteString after, int limit) {
         return scan(graph, part, prefix, after, limit, "");

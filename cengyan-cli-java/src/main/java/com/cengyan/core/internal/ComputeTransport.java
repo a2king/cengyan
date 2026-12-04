@@ -21,11 +21,13 @@ import java.util.logging.Logger;
  * 分布式 Compute 的多地址传输，语义与 pycengyan 的 {@code ComputeTransport} 一致：
  * <ul>
  *   <li>不自动判断 GQL 是读还是写，由调用方显式传 {@code write}；</li>
+ *   <li>未指定地址时，每次请求在已配置的计算节点中随机选择一台；</li>
  *   <li>写请求断线或读超时时，用同一 requestId 在其他节点重试，首次发送加最多 3 次重试；
+ *       同一次请求的下一次尝试避开刚刚失败的节点。
  *       超过原始截止时间或重试用尽时返回 {@code code=FAILED}（提交状态未知），不抛异常；</li>
- *   <li>读请求断线不重发，但默认入口会离开失败的节点；</li>
+ *   <li>读请求断线不重发；</li>
  *   <li>服务端业务错误原样返回，不重试；</li>
- *   <li>指定地址失败只影响本次请求，不挪动默认入口。</li>
+ *   <li>指定地址时先发往该地址；失败后的重试在已配置节点中随机选择，并避开刚刚失败的地址。</li>
  * </ul>
  * 线程安全：锁只保护地址表，网络往返在锁外。
  */
@@ -63,7 +65,7 @@ public final class ComputeTransport implements Transport {
         return Collections.unmodifiableList(new ArrayList<Address>(unique));
     }
 
-    /** 当前默认入口。 */
+    /** 最近一次默认选址的结果。刷新地址表时，若该地址仍在新表中则保留。 */
     public Address address() {
         synchronized (lock) {
             return addresses.get(index);
@@ -95,13 +97,14 @@ public final class ComputeTransport implements Transport {
             attempts = WRITE_ATTEMPTS;
         }
         Address target = preferred;
+        Address avoid = null;
         for (int attempt = 0; ; attempt++) {
             long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
             if (remaining <= 0) {
                 if (write) return uncertain(request, "写请求已到达原始截止时间，提交状态无法确认，数据可能已经提交", null);
                 throw new ReadTimeoutException("请求已到达截止时间", "READ_TIMEOUT", null);
             }
-            Address current = target != null ? target : address();
+            Address current = target != null ? target : pick(avoid);
             request.put("remainingTimeoutMs", Math.max(1L, remaining));
             Connection connection;
             try {
@@ -114,8 +117,8 @@ public final class ComputeTransport implements Transport {
             try {
                 return connection.request(request, remaining);
             } catch (ConnectionException | ReadTimeoutException error) {
-                // 读不重试，但下次请求也不能再连回已失败的节点；写继续在别的节点重试。
-                switchFrom(current);
+                // 读不重试。写继续重试，下一次尝试避开刚刚失败的节点。
+                avoid = current;
                 target = null;
                 if (!write) {
                     LOG.log(Level.FINE, "读请求在 {0} 失败，不自动重发：{1}", new Object[] {current, error.getMessage()});
@@ -141,14 +144,25 @@ public final class ComputeTransport implements Transport {
         return response;
     }
 
-    /** 只有失败的正是当前入口时才换：指定地址失败不影响全局入口。 */
-    private void switchFrom(Address failed) {
+    /**
+     * 在地址表中随机选一台。{@code avoid} 仍在表中且还有其他地址时排除它，
+     * 多轮重试允许回到更早失败、现已恢复的节点。
+     */
+    private Address pick(Address avoid) {
         synchronized (lock) {
-            if (addresses.size() > 1 && addresses.get(index).equals(failed)) {
-                // 不选刚刚失败的入口；多轮允许回到已恢复的节点。
-                int offset = 1 + random.nextInt(addresses.size() - 1);
-                index = (index + offset) % addresses.size();
+            int size = addresses.size();
+            if (avoid == null || size == 1) {
+                index = random.nextInt(size);
+                return addresses.get(index);
             }
+            int failed = addresses.indexOf(avoid);
+            if (failed < 0) {
+                index = random.nextInt(size);
+                return addresses.get(index);
+            }
+            int offset = 1 + random.nextInt(size - 1);
+            index = (failed + offset) % size;
+            return addresses.get(index);
         }
     }
 

@@ -55,20 +55,8 @@ public final class SchemaController {
                         .addMutations(TransactionEngine.put(TransactionEngine.text("__schema/writeGate"), TransactionEngine.text("MIGRATING"))).build());
             }
             // PREPARE 决定之前已接纳事务必须完成或中止，不能在旧视图复制后迟到提交。
-            for (int part = 0; part < before.getPartitions(); part++) {
-                ByteString last = ByteString.EMPTY; String cursor = "";
-                do {
-                    // 恢复事务必须读取完整计划；摘要会清空 participants，不能交给 resume() 收尾。
-                    ScanPage page = storage.scan(before.getId(), part, TransactionEngine.TX_PREFIX, last, 100, cursor, false);
-                    for (var entry : page.getEntriesList()) {
-                        try {
-                            TransactionRecord record = TransactionRecord.parseFrom(entry.getValue());
-                            if (!record.getFinalized()) new TransactionEngine(storage).resume(record);
-                        } catch (com.google.protobuf.InvalidProtocolBufferException ex) { throw new ClusterException("CORRUPT_DATA", "事务记录损坏", ex); }
-                    }
-                    if (!page.getMore()) break; last = page.getLastKey(); cursor = page.getCursorId();
-                } while (true);
-            }
+            var transactions = new TransactionEngine(storage);
+            for (int part = 0; part < before.getPartitions(); part++) transactions.settlePartition(before.getId(), part);
             task = stage(task, "COPYING");
         }
         if (task.getStage().equals("COPYING")) {

@@ -12,7 +12,7 @@ public interface Transport extends AutoCloseable {
      *
      * @param timeoutMillis 总预算，null 用默认超时
      * @param write         写请求：断线时用同一 requestId 在其他节点重试，最终无法确认时返回 code=FAILED
-     * @param address       指定目标节点；null 用当前默认入口。指定节点失败时改走默认入口
+     * @param address       指定目标节点；null 表示在已配置地址中随机选择。指定节点失败时，重试改走其他已配置地址
      */
     Map<String, Object> request(Map<String, Object> payload, Long timeoutMillis, boolean write, Address address);
 

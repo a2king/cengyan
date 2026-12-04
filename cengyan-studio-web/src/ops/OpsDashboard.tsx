@@ -52,6 +52,25 @@ function loadText(row: Row) {
   return active === undefined && queued === undefined ? '—' : `写入 ${active ?? '—'} · 排队 ${queued ?? '—'}`;
 }
 
+function transactionReclaim(row: Row) {
+  if (row.role !== 'STORAGE' || row.state !== 'REACHABLE' || !row.indexedTransactionMaintenance) return '—';
+  const metrics = recordValue(row.transactionMaintenance);
+  const lag = numberValue(metrics?.oldestDueLagMs);
+  if (lag === undefined) return '等待采样';
+  const seconds = Math.floor(lag / 1000);
+  const duration = seconds >= 3600
+    ? `${Math.floor(seconds / 3600)} 小时 ${Math.floor(seconds % 3600 / 60)} 分`
+    : seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+  const details = [
+    `已采样 Leader 分片 ${numberValue(metrics?.dueShardsSampled) ?? '—'}`,
+    `累计已处理 ${numberValue(metrics?.reclaimCompleted) ?? '—'}`,
+    `延期 ${numberValue(metrics?.reclaimDeferred) ?? '—'}`,
+    `失败 ${numberValue(metrics?.reclaimFailed) ?? '—'}`,
+    `限流轮次 ${numberValue(metrics?.throttledShardPasses) ?? '—'}`,
+  ];
+  return <span title={details.join(' · ')}>{duration}</span>;
+}
+
 function nodeColumns(leader: string): NonNullable<TableProps<NodeRow>['columns']> {
   return [
     {
@@ -75,6 +94,7 @@ function nodeColumns(leader: string): NonNullable<TableProps<NodeRow>['columns']
     { title: '堆内存', key: 'heap', className: 'ops-num-col', width: 170, render: (_, row) => `${bytesText(row.heapUsedBytes)} / ${bytesText(row.heapMaxBytes)}` },
     { title: '线程', key: 'threads', className: 'ops-num-col', width: 72, render: (_, row) => numberValue(row.threadCount) ?? '—' },
     { title: '负载', key: 'load', className: 'ops-num-col', width: 190, render: (_, row) => loadText(row) },
+    { title: '事务回收积压', key: 'txReclaim', className: 'ops-num-col', width: 140, render: (_, row) => transactionReclaim(row) },
     { title: '最近成功', key: 'success', className: 'ops-num-col', width: 180, render: (_, row) => timeText(row.successAt) },
   ];
 }

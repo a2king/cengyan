@@ -131,13 +131,17 @@ class ComputeTransport:
         if transport is not None and self._forget(transport):
             _close_quietly(transport)
 
-    def _switch(self, failed):
+    def _pick(self, avoid):
+        """在地址表中随机选一台。avoid 仍在表中且还有其他地址时排除它。"""
         with self._lock:
-            # 只有失败的正是当前入口时才换：指定地址（如分片 Leader 旁的节点）失败不影响全局入口。
-            if len(self.addresses) > 1 and self.addresses[self._index] == failed:
-                # 重试不选刚刚失败的入口；多轮允许回到已恢复的节点。
-                offset = 1 + self._rng.randrange(len(self.addresses) - 1)
-                self._index = (self._index + offset) % len(self.addresses)
+            size = len(self.addresses)
+            if avoid is None or size == 1 or avoid not in self.addresses:
+                self._index = self._rng.randrange(size)
+            else:
+                failed = self.addresses.index(avoid)
+                offset = 1 + self._rng.randrange(size - 1)
+                self._index = (failed + offset) % size
+            return self.addresses[self._index]
 
     def request(self, payload, timeout=None, *, write=False, address=None):
         with self._lock:
@@ -162,6 +166,7 @@ class ComputeTransport:
             holder.preferred = None
 
     def _request_attempts(self, holder, request, deadline, attempts, write):
+        avoid = None
         for attempt in range(attempts):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -169,7 +174,7 @@ class ComputeTransport:
                     return {"code": "FAILED", "requestId": request["requestId"],
                             "message": "写请求已到达原始截止时间，提交状态无法确认，数据可能已经提交"}
                 raise ReadTimeoutError("请求已到达截止时间", "READ_TIMEOUT")
-            target = holder.preferred or self.address
+            target = holder.preferred if holder.preferred is not None else self._pick(avoid)
             try:
                 # 服务端业务错误原样返回；只有断线/读超时进入网络重试。
                 request["remainingTimeoutMs"] = max(1, int(remaining * 1000))
@@ -177,8 +182,8 @@ class ComputeTransport:
             except (CengyanConnectionError, ReadTimeoutError) as error:
                 self._discard(holder, target)
                 holder.preferred = None
-                # 读不重试，但下次请求也不能再连回已失败的节点；写继续在别的节点重试。
-                self._switch(target)
+                # 读不重试。写继续重试，下一次尝试避开刚刚失败的节点。
+                avoid = target
                 if not write:
                     raise
                 with self._lock:

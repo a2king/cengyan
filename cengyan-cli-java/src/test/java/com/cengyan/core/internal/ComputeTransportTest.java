@@ -87,17 +87,34 @@ class ComputeTransportTest {
     }
 
     @Test
-    void readDisconnectIsNotRetriedButMovesDefaultEntry() {
-        AtomicInteger calls = new AtomicInteger();
-        FakeConnections fake = new FakeConnections((address, p) -> calls.incrementAndGet() == 1 ? lost() : FakeConnections.response("OK"));
+    void readDisconnectIsNotRetried() {
+        FakeConnections fake = new FakeConnections((address, p) -> lost());
         ComputeTransport transport = transport(fake, A, B, C);
         try {
-            Address failedAt = transport.address();
             assertThrows(ConnectionException.class, () -> transport.request(payload("read"), null, false, null));
             assertEquals(1, fake.sent.size());
-            assertNotEquals(failedAt, transport.address());
-            transport.request(payload("read"), null, false, null);
-            assertNotEquals(failedAt, fake.sent.get(1).address);
+        } finally {
+            transport.close();
+        }
+    }
+
+    @Test
+    void requestsSpreadAcrossConfiguredAddresses() {
+        FakeConnections fake = FakeConnections.ok();
+        ComputeTransport transport = new ComputeTransport(Arrays.asList(A, B), 30_000,
+                new ConnectionPool(fake, 8, 60_000), new Random() {
+                    private int n;
+
+                    @Override
+                    public int nextInt(int bound) {
+                        return n++ % bound;
+                    }
+                });
+        try {
+            for (int i = 0; i < 4; i++) transport.request(payload("read"), null, false, null);
+            Set<Address> seen = new HashSet<Address>();
+            for (FakeConnections.Sent sent : fake.sent) seen.add(sent.address);
+            assertEquals(new HashSet<Address>(Arrays.asList(A, B)), seen);
         } finally {
             transport.close();
         }
@@ -211,15 +228,14 @@ class ComputeTransportTest {
     }
 
     @Test
-    void failedPreferredAddressDoesNotMoveDefaultEntry() {
+    void failedPreferredAddressRetriesOnAConfiguredNode() {
         Address x = new Address("x", 9);
         FakeConnections fake = new FakeConnections((address, p) -> address.equals(x) ? lost() : FakeConnections.response("OK"));
         ComputeTransport transport = transport(fake, A, B, C);
         try {
-            Address entry = transport.address();
             assertEquals("OK", transport.request(payload("bulkInsert"), null, true, x).get("code"));
-            assertEquals(entry, fake.sent.get(1).address, "指定地址断线后改走默认入口重试");
-            assertEquals(entry, transport.address());
+            assertEquals(x, fake.sent.get(0).address);
+            assertTrue(Arrays.asList(A, B, C).contains(fake.sent.get(1).address));
         } finally {
             transport.close();
         }

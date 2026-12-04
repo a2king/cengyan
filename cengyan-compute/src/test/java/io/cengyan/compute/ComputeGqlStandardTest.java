@@ -61,6 +61,39 @@ class ComputeGqlStandardTest {
             assertEquals("甲", inserted.path("rows").get(0).get(0).asText(), inserted.toString());
             assertEquals(0.6, inserted.path("rows").get(0).get(1).asDouble(), 1e-9);
 
+            String previousView = System.setProperty("cengyan.transaction_read_views", "true");
+            try {
+                var request = query(token, "", "").put("op", "ops.metrics");
+                var before = call(writer, reader, request).path("transactionReadPaths");
+                var result = call(writer, reader, query(token, "企业", "MATCH (n:公司) RETURN n.名称"));
+                ok(result);
+                assertEquals(2, result.path("rows").size());
+                var after = call(writer, reader, request).path("transactionReadPaths");
+                assertEquals(before.path("pinnedViews").asLong() + 1, after.path("pinnedViews").asLong());
+                assertTrue(after.path("pinnedDecisionReads").asLong() > before.path("pinnedDecisionReads").asLong());
+                assertEquals(before.path("fullViewScanPages").asLong(), after.path("fullViewScanPages").asLong());
+            } finally {
+                if (previousView == null) System.clearProperty("cengyan.transaction_read_views");
+                else System.setProperty("cengyan.transaction_read_views", previousView);
+            }
+
+            var walkMetrics = query(token, "", "").put("op", "ops.metrics");
+            var beforeWalk = call(writer, reader, walkMetrics).path("transactionReadPaths");
+            var walkCount = call(writer, reader, query(token, "企业", """
+                    MATCH p = (a {id:'a'})-[e:持股]->{1,5}(b:公司) RETURN count(p) AS total"""));
+            ok(walkCount);
+            assertEquals(JSON.readTree("[[1]]"), walkCount.path("rows"));
+            var limited = call(writer, reader, query(token, "企业", "MATCH (n:公司 {id:'missing'}) RETURN n LIMIT 1"));
+            ok(limited);
+            assertTrue(limited.path("rows").isEmpty());
+            var pathRows = call(writer, reader, query(token, "企业", "MATCH p = (a {id:'a'})-[:持股]-{1,2}(b {id:'b'}) RETURN p LIMIT 10"));
+            ok(pathRows);
+            assertEquals(1, pathRows.path("rows").size());
+            var afterWalk = call(writer, reader, walkMetrics).path("transactionReadPaths");
+            assertEquals(beforeWalk.path("scopedWalkCounts").asLong() + 1, afterWalk.path("scopedWalkCounts").asLong());
+            assertEquals(beforeWalk.path("scopedPaths").asLong() + 1, afterWalk.path("scopedPaths").asLong());
+            assertEquals(beforeWalk.path("fullViewScanPages").asLong(), afterWalk.path("fullViewScanPages").asLong());
+
             JsonNode shareholders = call(writer, reader, query(token, "企业", """
                     MATCH p = (s:公司)-[:持股]->{1,7}(t:公司) WHERE id(s) = 'a'
                     LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * coalesce(CAST(rel.比例 AS DOUBLE), 0.0))
@@ -168,6 +201,28 @@ class ComputeGqlStandardTest {
             var afterEndpoints = call(writer, reader, metrics).path("transactionReadPaths");
             assertEquals(after.path("scopedMatches").asLong() + 3, afterEndpoints.path("scopedMatches").asLong());
             assertEquals(after.path("fullViewScanPages").asLong(), afterEndpoints.path("fullViewScanPages").asLong());
+
+            ok(call(writer, reader, JSON.createObjectNode().put("op", "admin").put("command", "createUser").put("token", token)
+                    .put("user", "reclaim_reader").put("password", "reader-test-123").put("role", "read")));
+            var readerLogin = call(writer, reader, JSON.createObjectNode().put("op", "login").put("user", "reclaim_reader").put("password", "reader-test-123"));
+            ok(readerLogin);
+            var start = "CALL cengyan.txReclaim('企业', 0)";
+            var denied = call(writer, reader, query(readerLogin.path("token").asText(), "", start));
+            assertEquals("FORBIDDEN", denied.path("code").asText(), denied.toString());
+            String oldFlag = System.setProperty("cengyan.indexed_transaction_maintenance", "true");
+            try {
+                JsonNode accepted = call(writer, reader, query(token, "", start));
+                ok(accepted);
+                assertEquals("QUEUED", accepted.path("rows").path(0).path(0).path("state").asText());
+                String id = accepted.path("job").path("id").asText();
+                assertFalse(id.isBlank());
+                var status = call(writer, reader, query(token, "", "CALL cengyan.txReclaimStatus('" + id + "')"));
+                ok(status);
+                assertEquals(id, status.path("rows").path(0).path(0).path("id").asText());
+            } finally {
+                if (oldFlag == null) System.clearProperty("cengyan.indexed_transaction_maintenance");
+                else System.setProperty("cengyan.indexed_transaction_maintenance", oldFlag);
+            }
 
             JsonNode deleted = call(writer, reader, query(token, "企业", "MATCH (b:公司 {id: 'b'}) DETACH DELETE b FINISH"));
             ok(deleted);

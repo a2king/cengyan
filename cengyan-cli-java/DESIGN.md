@@ -7,7 +7,7 @@
 
 ## 1. 工程
 
-- 坐标：`com.cengyan:cengyan-cli-java:1.0.0`（groupId 待确认，见末尾）
+- 坐标：`com.cengyan:cengyan-cli-java:1.0.2`（groupId 待确认，见末尾）
 - 包名：`com.cengyan.core`
 - 编译：`--release 8`，主代码只用 Java 8 API
 - 运行时依赖：仅 `jackson-core`（流式 API），shade 重定位到 `com.cengyan.core.shaded.jackson`，
@@ -45,7 +45,7 @@ cengyan-cli-java/
 ## 3. 协议语义（与 pycengyan 一致）
 
 - 写请求的 `requestId` 在 `ClusterClient.request` 一次生成，断线重试、令牌过期重发都沿用
-- 写请求断线换节点重试最多 3 次，超过截止时间返回 `FAILED`；读请求断线不重试，下次请求换节点
+- 未指定节点时，每次请求在已配置地址中随机选择一台。写请求断线换节点重试最多 3 次（避开刚刚失败的节点），超过截止时间返回 `FAILED`；读请求断线不重试
 - 每次尝试把 `remainingTimeoutMs` 设为剩余预算，socket 读超时同为剩余预算
 - `FAILED` / `QUERY_TIMEOUT`：写请求 → `CommitUncertainException`；读请求 → `InternalException` / `QueryTimeoutException`
 - 紧凑 JSON；拒绝 NaN/Infinity；单行超过 8 MiB 在发送前抛 `RequestTooLargeException`
