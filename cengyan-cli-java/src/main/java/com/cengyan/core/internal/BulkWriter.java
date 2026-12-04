@@ -126,7 +126,7 @@ public final class BulkWriter {
         for (Batch batch : batches.values()) batch.flush();
     }
 
-    /** 分片 → 与该分片 Leader 同机的计算节点；匹配不上的分片走默认入口。 */
+    /** 分片 → 与该分片 Leader 同机的计算节点；匹配不上的分片在已配置地址中随机选择。 */
     private static Map<Object, Address> routes(Map<String, Object> topology) {
         Map<String, Address> computes = new LinkedHashMap<String, Address>();
         Object rawComputes = topology.get("computes");

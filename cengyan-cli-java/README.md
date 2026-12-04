@@ -5,13 +5,13 @@ Cengyan 图数据库的官方同步 Java SDK。只面向 Compute 协议：图名
 
 - 运行环境：**Java 8+**
 - 一个 jar，没有传递依赖（jackson-core 已重定位到 `com.cengyan.core.shaded.jackson`）
-- 坐标：`com.cengyan:cengyan-cli-java:1.0.0`，包名 `com.cengyan.core`
+- 坐标：`com.cengyan:cengyan-cli-java:1.0.2`，包名 `com.cengyan.core`
 
 ## 构建
 
 ```bash
 cd cengyan-cli-java
-mvn package          # 产物 target/cengyan-cli-java-1.0.0.jar，可直接放进 classpath
+mvn package          # 产物 target/cengyan-cli-java-1.0.2.jar，可直接放进 classpath
 ```
 
 本目录是独立工程：不继承仓库根 pom，不依赖任何服务端模块，服务端构建也不包含它。
@@ -46,7 +46,7 @@ try (ClusterClient client = ClusterClient.builder()
 SDK 不猜 GQL 的读写属性，`execute` 默认按只读处理：
 
 ```java
-graph.read("MATCH (n) RETURN n LIMIT 10");          // 断线不重试，下次请求换节点
+graph.read("MATCH (n) RETURN n LIMIT 10");          // 断线不重试；未指定节点时每次请求随机选一台
 graph.write("INSERT (n:Person {id: 1, name: 'A'})"); // 断线换节点重试最多 3 次，同一 requestId
 graph.execute(query, params, true, Duration.ofMinutes(5));  // 显式指定读写和超时
 ```

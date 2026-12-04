@@ -49,15 +49,13 @@ class ConnectionReuseTest(unittest.TestCase):
             transport.close()
         self.assertEqual(2, len(pool.closed))
 
-    def test_failed_preferred_address_does_not_move_default_entry(self):
+    def test_failed_preferred_address_retries_on_a_configured_node(self):
         pool = Pool(fail={("x", 9)})
         transport = ComputeTransport([("a", 1), ("b", 2), ("c", 3)], transport_factory=pool)
         try:
-            entry = transport.address
             response = transport.request({"op": "bulkInsert"}, write=True, address=("x", 9))
-            # 指定地址断线后改走默认入口重试，默认入口本身不受影响。
-            self.assertEqual(entry, response["address"])
-            self.assertEqual(entry, transport.address)
+            self.assertIn(response["address"], {("a", 1), ("b", 2), ("c", 3)})
+            self.assertEqual(("x", 9), pool.opened[0])
         finally:
             transport.close()
 
@@ -80,13 +78,14 @@ class ConnectionReuseTest(unittest.TestCase):
 
     def test_write_during_close_is_reported_as_uncertain(self):
         transport = ComputeTransport([("a", 1)], transport_factory=Pool(fail={("a", 1)}))
-        original = transport._switch
+        original = transport._pick
 
-        def close_then_switch(failed):
-            transport.close()
-            original(failed)
+        def close_on_retry(avoid):
+            if avoid is not None:
+                transport.close()
+            return original(avoid)
 
-        transport._switch = close_then_switch
+        transport._pick = close_on_retry
         response = transport.request({"op": "bulkInsert", "requestId": "r1"}, write=True)
         self.assertEqual("FAILED", response["code"])
         self.assertEqual("r1", response["requestId"])

@@ -32,7 +32,7 @@ class FakeConnections:
 class ComputeTransportTest(unittest.TestCase):
     def test_write_retries_same_request_at_other_nodes(self):
         fake = FakeConnections([ConnectionError("lost"), ConnectionError("lost"), {"code": "OK"}])
-        # 三个地址才能保证 _switch 的 offset(1..n-1) 一定换到不同节点。
+        # 重试会避开刚刚失败的节点。
         with_transport = ComputeTransport([("a", 1), ("b", 2), ("c", 3)], transport_factory=fake, rng=random.Random(1))
         payload = {"op": "write", "graphId": 1, "token": "user-token"}
         try:
@@ -69,17 +69,25 @@ class ComputeTransportTest(unittest.TestCase):
         finally:
             transport.close()
 
-    def test_read_disconnect_leaves_transport_on_another_node(self):
-        fake = FakeConnections([ConnectionError("lost"), {"code": "OK"}])
-        transport = ComputeTransport([("a", 1), ("b", 2), ("c", 3)], transport_factory=fake)
+    def test_requests_are_spread_across_addresses(self):
+        class Alternating(random.Random):
+            def __init__(self):
+                super().__init__()
+                self.n = 0
+
+            def randrange(self, start, stop=None, step=1):
+                if stop is None:
+                    start, stop = 0, start
+                value = start + (self.n % (stop - start))
+                self.n += 1
+                return value
+
+        fake = FakeConnections([{"code": "OK"} for _ in range(4)])
+        transport = ComputeTransport([("a", 1), ("b", 2)], transport_factory=fake, rng=Alternating())
         try:
-            failed_at = transport.address
-            with self.assertRaises(ConnectionError):
+            for _ in range(4):
                 transport.request({"op": "read"})
-            # 读不自动重发，但下一次请求必须离开刚才失败的节点。
-            self.assertNotEqual(failed_at, transport.address)
-            transport.request({"op": "read"})
-            self.assertNotEqual(failed_at, fake.requests[1][0])
+            self.assertEqual({"a", "b"}, {entry[0] for entry in fake.requests})
         finally:
             transport.close()
 

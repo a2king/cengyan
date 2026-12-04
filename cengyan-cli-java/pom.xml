@@ -11,7 +11,7 @@
 
     <groupId>com.cengyan</groupId>
     <artifactId>cengyan-cli-java</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.2</version>
     <packaging>jar</packaging>
     <name>cengyan-cli-java</name>
     <description>Official synchronous Java SDK for the Cengyan graph database (Java 8+)</description>

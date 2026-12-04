@@ -10,12 +10,12 @@ pip install ./cengyan-cli-python
 
 发布包内解压后位于 `sdk/python/`，或直接加 `PYTHONPATH=<包>/sdk/python/src`。
 
-单独发布 SDK 时，用 Python 3.11 或更新版本运行 `python cengyan-cli-python/build-release.py`，生成 `cengyan-cli-python/dist/pycengyan-1.0.1.zip`。
-将 ZIP 放到调用方项目的 `lib/` 下，在该项目的 `[project].dependencies` 中加入 `pycengyan==1.0.1`，并配置本地来源：
+单独发布 SDK 时，用 Python 3.11 或更新版本运行 `python cengyan-cli-python/build-release.py`，生成 `cengyan-cli-python/dist/pycengyan-1.0.2.zip`。
+将 ZIP 放到调用方项目的 `lib/` 下，在该项目的 `[project].dependencies` 中加入 `pycengyan==1.0.2`，并配置本地来源：
 
 ```toml
 [tool.uv.sources]
-pycengyan = { path = "./lib/pycengyan-1.0.1.zip" }
+pycengyan = { path = "./lib/pycengyan-1.0.2.zip" }
 ```
 
 在调用方项目目录运行 `uv sync`。
@@ -34,8 +34,8 @@ with ClusterClient([("127.0.0.1", 19669)], user="root", password="***") as clien
         print(row["name"])
 ```
 
-`ClusterClient` 可以给多个计算节点地址；写请求断线会在其他节点用同一 `requestId` 重试最多三次，
-读请求断线不重发，但下一次请求会离开失败的节点。写请求的 `requestId` 在 `ClusterClient.request`
+`ClusterClient` 可以给多个计算节点地址。未指定节点时，每次查询和更新在这些地址中随机选择一台。
+写请求断线会避开刚刚失败的节点，用同一 `requestId` 重试最多三次；读请求断线不重发。写请求的 `requestId` 在 `ClusterClient.request`
 里一次定下，断线重试和令牌过期后的重发都用它，服务端在幂等窗口内按它去重。
 
 `password` 必填，SDK 不提供默认口令；`user` 默认 `root`。

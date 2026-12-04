@@ -45,7 +45,7 @@ import java.util.logging.Logger;
  * <ul>
  *   <li>写请求的 requestId 在这里一次定下，断线重试（换节点，最多 3 次）和令牌过期后的重发都用它，
  *       服务端在幂等窗口内按它去重；最终无法确认时抛 {@link com.cengyan.core.exception.CommitUncertainException}；</li>
- *   <li>读请求断线不重发，但下一次请求会离开失败的节点。</li>
+ *   <li>读请求断线不重发。未指定节点时，每次请求在已配置的地址中随机选择一台。</li>
  * </ul>
  * 首次请求时自动登录；令牌过期时自动重登一次并重发。线程安全，应在应用内复用同一个实例。
  */
@@ -127,7 +127,7 @@ public final class ClusterClient implements AutoCloseable {
      * 发送一条底层协议请求。
      *
      * @param timeout 总预算（含重试），null 用客户端默认超时
-     * @param address 指定计算节点，null 用默认入口；指定节点断线时改走默认入口
+     * @param address 指定计算节点，null 表示在已配置地址中随机选择；指定节点断线时，重试改走其他已配置地址
      */
     public Map<String, Object> request(Map<String, ?> payload, boolean write, Duration timeout, Address address) {
         Map<String, Object> body = new LinkedHashMap<String, Object>(payload);

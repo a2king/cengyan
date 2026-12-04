@@ -210,7 +210,7 @@ class ClusterGraph:
         computes = list(topology.get("computes") or [])
 
         def address_for(part):
-            # 优先把批次发给与分片 Leader 同机的 Compute；匹配不上时走默认入口。
+            # 优先把批次发给与分片 Leader 同机的 Compute；匹配不上时在已配置地址中随机选择。
             host = (leaders.get(part) or {}).get("host")
             for compute in computes:
                 if host and compute.get("host") == host and isinstance(compute.get("port"), int):

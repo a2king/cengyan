@@ -77,6 +77,8 @@ public final class LineConnection implements Connection {
         } catch (SocketTimeoutException ex) {
             broken = true;
             close();
+            // connect() 成功后才会赋值 socket。建连阶段超时还没发出请求，按连接失败处理。
+            if (socket == null) throw new ConnectionException("连接超时", "CONNECTION_ERROR", null, ex);
             throw new ReadTimeoutException("读取响应超时", "READ_TIMEOUT", null, ex);
         } catch (IOException ex) {
             broken = true;
