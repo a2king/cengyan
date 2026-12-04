@@ -80,6 +80,20 @@ public record StorageConfig(String clusterId, String nodeId, InetSocketAddress r
     }
     /** 已提交历史版本在分片库里的保留期；到期后压缩成基线以回收空间。 */
     public long versionRetentionMs() { return operationalNumber("version_retention_ms", io.cengyan.distributed.VersionMaintenance.DEFAULT_RETENTION_MS); }
+    public long transactionReclaimIntervalMs() {
+        return reclaimNumber("transaction_reclaim_interval_ms", transactionRecoveryIntervalMs, 1_000, Long.MAX_VALUE);
+    }
+    public int transactionReclaimBatchSize() {
+        return (int) reclaimNumber("transaction_reclaim_batch_size", 128, 1, 128);
+    }
+    public long transactionReclaimBudgetMs() {
+        return reclaimNumber("transaction_reclaim_budget_ms", 8_000, 1_000, 60_000);
+    }
+    private long reclaimNumber(String key, long fallback, long min, long max) {
+        long value = operationalNumber(key, fallback);
+        if (value < min || value > max) throw new IllegalArgumentException("事务回收参数超出范围：" + key);
+        return value;
+    }
     public String zone() { return operationalText("zone"); }
     public String rack() { return operationalText("rack"); }
     /** @return true 表示配置仍写着已删除的 rebuild 模式，启动必须失败 */
@@ -146,7 +160,8 @@ public record StorageConfig(String clusterId, String nodeId, InetSocketAddress r
         operations.setProperty("data_storage_mode", dataMode);
         for (String key : List.of("replica_recovery_timeout_ms", "background_interval_ms", "background_bytes_per_second", "async_snapshot_seal",
                 "dropped_graph_delete_bytes_per_second",
-                "idempotency_window_ms", "version_retention_ms", "version_read_protection_ms", "zone", "rack")) {
+                "idempotency_window_ms", "version_retention_ms", "version_read_protection_ms",
+                "transaction_reclaim_interval_ms", "transaction_reclaim_batch_size", "transaction_reclaim_budget_ms", "zone", "rack")) {
             if (p.containsKey(key)) operations.setProperty(key, p.getProperty(key));
         }
         if (!operations.isEmpty()) {

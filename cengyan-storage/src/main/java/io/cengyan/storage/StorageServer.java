@@ -17,11 +17,15 @@ import io.cengyan.distributed.SchemaLeases;
 import io.cengyan.distributed.SchemaController;
 import org.apache.ratis.protocol.*;
 import org.apache.ratis.server.DivisionInfo;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -63,6 +67,13 @@ public final class StorageServer implements AutoCloseable {
     /** 历史版本压缩：保留期来自 version_retention_ms，决定分片库里旧版本占用。 */
     private final io.cengyan.distributed.VersionMaintenance versions;
     private final long versionReadProtectionMs;
+    private final long reclaimIntervalMs, reclaimBudgetMs;
+    private final int reclaimBatchSize;
+    private final TransactionMaintenanceJobs transactionJobs;
+    private final Semaphore reclaimPermit = new Semaphore(1);
+    private final ScheduledExecutorService reclaim = Executors.newScheduledThreadPool(2, r -> {
+        Thread t = new Thread(r, "storage-transaction-reclaim"); t.setDaemon(true); return t;
+    });
     private final ThreadPoolExecutor writers;
     private final ThreadPoolExecutor writeParticipants;
     private final ThreadPoolExecutor dataRequests;
@@ -126,6 +137,9 @@ public final class StorageServer implements AutoCloseable {
             throws IOException, InterruptedException {
         this.config = config;
         this.invocation = invocation;
+        reclaimIntervalMs = config.transactionReclaimIntervalMs();
+        reclaimBudgetMs = config.transactionReclaimBudgetMs();
+        reclaimBatchSize = config.transactionReclaimBatchSize();
         StorageGateway.setIdempotencyWindowMs(config.idempotencyWindowMs());
         // 不转换或删除旧单机数据。
         if (Files.exists(config.directory().resolve("_system")) || Files.exists(config.directory().resolve("CURRENT"))) {
@@ -137,6 +151,7 @@ public final class StorageServer implements AutoCloseable {
         gateway = new StorageGateway(config.clusterId(), config.metadataMembers().stream()
                 .map(peer -> StorageConfig.endpoint(peer.getClientAddress())).toList());
         gateway.limit(config.rpcMaxPayload(), config.rpcMaxInflight());
+        transactionJobs = new TransactionMaintenanceJobs(gateway);
         dropCleanup = new DroppedGraphCleanup(config, node, gateway, closed);
         maintenanceGate = new RaftMaintenance(config, gateway, node);
         replicaBootstrap = new ReplicaBootstrap(config, gateway, node, reconfigurers);
@@ -219,6 +234,7 @@ public final class StorageServer implements AutoCloseable {
             gateway.close();
             recovery.shutdownNow();
             recoveryWorkers.shutdownNow();
+            reclaim.shutdownNow();
             topologyWorkers.shutdownNow();
             coordinators.shutdownNow();
             writers.shutdownNow();
@@ -235,6 +251,8 @@ public final class StorageServer implements AutoCloseable {
             throw ex;
         }
         recovery.scheduleWithFixedDelay(this::recoverTransactions, 2000, config.transactionRecoveryIntervalMs(), TimeUnit.MILLISECONDS);
+        reclaim.scheduleWithFixedDelay(this::reclaimTransactions, 2000, reclaimIntervalMs, TimeUnit.MILLISECONDS);
+        reclaim.scheduleWithFixedDelay(this::advanceTransactionJob, 1000, 1000, TimeUnit.MILLISECONDS);
         maintenance.scheduleWithFixedDelay(() -> {
             try { maintenanceGate.tick(); }
             catch (Exception ex) { org.slf4j.LoggerFactory.getLogger(StorageServer.class).debug("维护标记等待重试：{}", ex.toString()); }
@@ -435,6 +453,37 @@ public final class StorageServer implements AutoCloseable {
                     }
                     if (inbound.getMethod().equals("ops.metrics")) {
                         result.complete(response("OK", "", metrics())); return;
+                    }
+                    if (inbound.getMethod().equals(TransactionMaintenanceJobs.START) || inbound.getMethod().equals(TransactionMaintenanceJobs.STATUS)) {
+                        var json = new ObjectMapper();
+                        var body = json.readTree(inbound.getBody().toByteArray());
+                        boolean startJob = inbound.getMethod().equals(TransactionMaintenanceJobs.START);
+                        if (startJob && !Boolean.getBoolean("cengyan.indexed_transaction_maintenance")) {
+                            throw new ClusterException("UNSUPPORTED", "请先在各 Storage 开启索引化事务维护");
+                        }
+                        if (body == null || !body.isObject()) throw new ClusterException("INVALID_ARGUMENT", "事务回收请求需要 JSON 对象");
+                        var job = startJob ? transactionJobs.start(body, inbound.getContext().getRequestId()) : transactionJobs.status(body);
+                        result.complete(response("OK", "", ByteString.copyFrom(json.writeValueAsBytes(job)))); return;
+                    }
+                    if (inbound.getMethod().equals(TransactionMaintenanceJobs.RECLAIM)) {
+                        var context = inbound.getContext();
+                        var group = GroupIds.data(config.clusterId(), context.getGraphId(), context.getPartId());
+                        var division = node.server().getDivision(group);
+                        if (!division.getInfo().isLeaderReady()) {
+                            result.complete(notLeader(division.getInfo(), division.getRaftConf().getAllPeers())); return;
+                        }
+                        if (!Boolean.getBoolean("cengyan.indexed_transaction_maintenance")) {
+                            throw new ClusterException("UNSUPPORTED", "该 Storage 尚未启用索引化事务维护");
+                        }
+                        if (preparedRestart != null || !reclaimPermit.tryAcquire()) {
+                            throw new ClusterException("RECLAIM_BUSY", "本机正处理另一轮事务回收");
+                        }
+                        try {
+                            var pass = reclaimGroup(group, Math.min(deadline, reclaimDeadline()), true);
+                            result.complete(response("OK", "", ByteString.copyFrom(new ObjectMapper().writeValueAsBytes(pass)))); return;
+                        } finally {
+                            reclaimPermit.release();
+                        }
                     }
                     if (inbound.getMethod().equals("ops.shards")) {
                         var json = new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode().put("code", "OK");
@@ -876,6 +925,7 @@ public final class StorageServer implements AutoCloseable {
         if (method.equals("tx.execute")) return writers;
         if (method.startsWith("import.")) return importRequests;
         if (method.equals("ops.metrics")) return metricsRequests;
+        if (method.equals(TransactionMaintenanceJobs.RECLAIM)) return opsRequests;
         if (method.equals("ops.shards") || method.equals("node.storageSize")) return opsRequests;
         if (method.equals("data.membership") || method.equals("data.receiving") || method.startsWith("data.bootstrap")) return dataRequests;
         if (method.startsWith("kv.") || method.equals("data.status")) return request.getContext().getGraphId() > 0 ? dataRequests : metadataRequests;
@@ -901,6 +951,7 @@ public final class StorageServer implements AutoCloseable {
         json.put("indexedTransactionMaintenance", Boolean.getBoolean("cengyan.indexed_transaction_maintenance"));
         json.put("transactionIndexPages", transactionIndexPages.sum());
         json.put("legacyTransactionRecoveryPages", legacyTransactionRecoveryPages.sum());
+        appendTransactionMaintenanceMetrics(json.putObject("transactionMaintenance"));
         json.put("writeActive", writers.getActiveCount());
         json.put("writeQueued", writers.getQueue().size());
         json.put("writeParticipantActive", writeParticipants.getActiveCount());
@@ -1234,20 +1285,10 @@ public final class StorageServer implements AutoCloseable {
 
     private void recoverGroup(org.apache.ratis.protocol.RaftGroupId groupId, boolean purgeDue) throws Exception {
         if (Boolean.getBoolean("cengyan.indexed_transaction_maintenance")) {
-            boolean indexed = advanceTransactionIndex(groupId, TransactionEngine.indexProgressKey(false), false);
-            if (indexed) {
-                ByteString key = TransactionEngine.indexProgressKey(true);
-                if (Boolean.getBoolean("cengyan.transaction_terminal_archive")) {
-                    advanceTransactionIndex(groupId, key, true);
-                } else {
-                    ByteString progress = maintenanceGet(groupId, key);
-                    if (progress != null) maintenanceWrite(groupId, StorageGateway.batch("maintenance.tx-unindex-archive/" + java.util.UUID.randomUUID())
-                            .addConditions(StorageGateway.condition(key, progress))
-                            .addMutations(Mutation.newBuilder().setKey(key).setDelete(true)));
-                }
-            }
-            recoverTransactionIndex(groupId, TransactionEngine.TX_PENDING_PREFIX);
-            recoverTransactionIndex(groupId, TransactionEngine.TX_DUE_PREFIX);
+            var pass = processTransactionIndex(groupId, true, 128, Long.MAX_VALUE);
+            pendingVisited.add(pass.visited());
+            pendingResolved.add(pass.reclaimed());
+            pendingFailed.add(pass.failed());
         } else recoverLegacyTransactions(groupId);
         recoverDeletes(groupId);
         if (purgeDue) cleanupIdempotency(groupId);
@@ -1258,6 +1299,124 @@ public final class StorageServer implements AutoCloseable {
     private final java.util.concurrent.ConcurrentMap<MaintenanceIndex, ByteString> transactionPositions = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.LongAdder transactionIndexPages = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder legacyTransactionRecoveryPages = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder pendingVisited = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder pendingResolved = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder pendingFailed = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder reclaimVisited = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder reclaimCompleted = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder reclaimDeferred = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder reclaimFailed = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder throttledShardPasses = new java.util.concurrent.atomic.LongAdder();
+    private final ConcurrentMap<RaftGroupId, DueLag> dueLag = new ConcurrentHashMap<>();
+    private record DueLag(long decidedAtMs, long sampledAtMs) { }
+    private volatile long lastReclaimAtMs, lastReclaimDurationMs;
+    private String lastReclaimedGroup = "";
+
+    private void advanceTransactionJob() {
+        if (closed.get() || preparedRestart != null || !Boolean.getBoolean("cengyan.indexed_transaction_maintenance")) return;
+        try {
+            var metadata = node.server().getDivision(GroupIds.metadata(config.clusterId()));
+            if (!metadata.getInfo().isLeaderReady()) return;
+            long term = metadata.getInfo().getCurrentTerm();
+            try (var guard = StorageGateway.controller(term,
+                    () -> metadata.getInfo().isLeaderReady() && metadata.getInfo().getCurrentTerm() == term)) {
+                transactionJobs.tick();
+            }
+        } catch (Exception ex) {
+            if (!closed.get()) log.debug("手动事务回收等待下次推进：{}", ex.toString());
+        }
+    }
+
+    private long reclaimDeadline() {
+        return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(reclaimBudgetMs);
+    }
+
+    private void reclaimTransactions() {
+        if (closed.get() || preparedRestart != null || !Boolean.getBoolean("cengyan.indexed_transaction_maintenance")
+                || !reclaimPermit.tryAcquire()) return;
+        long start = System.nanoTime();
+        try {
+            RaftGroupId metadata = GroupIds.metadata(config.clusterId());
+            List<RaftGroupId> leaders = new ArrayList<>();
+            for (RaftGroupId group : node.server().getGroupIds()) {
+                if (group.equals(metadata)) continue;
+                try {
+                    if (node.server().getDivision(group).getInfo().isLeaderReady()) leaders.add(group);
+                } catch (IOException ignored) { /* The local shard was removed during routing enumeration. */ }
+            }
+            leaders.sort(Comparator.comparing(RaftGroupId::toString));
+            dueLag.keySet().retainAll(leaders);
+            transactionPositions.keySet().removeIf(key -> !leaders.contains(key.group()) && !key.group().equals(metadata));
+            int next = 0;
+            while (next < leaders.size() && leaders.get(next).toString().compareTo(lastReclaimedGroup) <= 0) next++;
+            long deadline = reclaimDeadline();
+            for (int i = 0; i < leaders.size() && !closed.get() && System.nanoTime() < deadline; i++) {
+                RaftGroupId group = leaders.get((next + i) % leaders.size());
+                lastReclaimedGroup = group.toString();
+                try { reclaimGroup(group, deadline, false); }
+                catch (InterruptedException ex) { Thread.currentThread().interrupt(); return; }
+                catch (Exception ex) {
+                    reclaimFailed.increment();
+                    log.debug("分片事务回收等待下次重试 group={}: {}", group, ex.toString());
+                }
+            }
+        } finally {
+            lastReclaimDurationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            lastReclaimAtMs = System.currentTimeMillis();
+            reclaimPermit.release();
+        }
+    }
+
+    private TransactionMaintenanceJobs.Pass reclaimGroup(RaftGroupId group, long deadline, boolean manual) throws Exception {
+        var diskBusy = hostMetrics.current().diskBusy();
+        boolean pressure = !dataRequests.getQueue().isEmpty() || !writers.getQueue().isEmpty()
+                || !writeParticipants.getQueue().isEmpty() || diskBusy != null && diskBusy >= 0.65;
+        int limit = pressure ? Math.max(1, reclaimBatchSize / 4) : reclaimBatchSize;
+        if (pressure) throttledShardPasses.increment();
+        boolean indexed;
+        if (manual) {
+            indexed = TransactionEngine.TX_INDEX_COMPLETE.equals(maintenanceGet(group, TransactionEngine.indexProgressKey(false)));
+        } else {
+            int pages = pressure ? 1 : TRANSACTION_INDEX_PAGES_PER_ROUND;
+            indexed = advanceTransactionIndex(group, TransactionEngine.indexProgressKey(false), false, pages, deadline);
+            if (indexed && System.nanoTime() < deadline) {
+                ByteString key = TransactionEngine.indexProgressKey(true);
+                if (Boolean.getBoolean("cengyan.transaction_terminal_archive")) {
+                    advanceTransactionIndex(group, key, true, pages, deadline);
+                } else {
+                    ByteString progress = maintenanceGet(group, key);
+                    if (progress != null) maintenanceWrite(group, StorageGateway.batch("maintenance.tx-unindex-archive/" + java.util.UUID.randomUUID())
+                            .addConditions(StorageGateway.condition(key, progress))
+                            .addMutations(Mutation.newBuilder().setKey(key).setDelete(true)));
+                }
+            }
+        }
+        var pass = processTransactionIndex(group, false, limit, deadline);
+        reclaimVisited.add(pass.visited());
+        reclaimCompleted.add(pass.reclaimed());
+        reclaimDeferred.add(pass.deferred());
+        reclaimFailed.add(pass.failed());
+        return new TransactionMaintenanceJobs.Pass(pass.visited(), pass.reclaimed(), pass.deferred(), pass.failed(),
+                !indexed || pass.moreCandidates());
+    }
+
+    private void appendTransactionMaintenanceMetrics(ObjectNode metrics) {
+        long now = System.currentTimeMillis(), oldestLag = 0;
+        int sampled = 0;
+        for (DueLag lag : dueLag.values()) {
+            if (now - lag.sampledAtMs() > reclaimIntervalMs + reclaimIntervalMs + reclaimBudgetMs) continue;
+            sampled++;
+            if (lag.decidedAtMs() > 0) oldestLag = Math.max(oldestLag, versions.collectThrough(now) - lag.decidedAtMs());
+        }
+        metrics.put("reclaimIntervalMs", reclaimIntervalMs).put("reclaimBatchSize", reclaimBatchSize)
+                .put("reclaimBudgetMs", reclaimBudgetMs).put("pendingVisited", pendingVisited.sum())
+                .put("pendingResolved", pendingResolved.sum()).put("pendingFailed", pendingFailed.sum())
+                .put("reclaimVisited", reclaimVisited.sum()).put("reclaimCompleted", reclaimCompleted.sum())
+                .put("reclaimDeferred", reclaimDeferred.sum()).put("reclaimFailed", reclaimFailed.sum())
+                .put("throttledShardPasses", throttledShardPasses.sum()).put("lastReclaimAtMs", lastReclaimAtMs)
+                .put("lastReclaimDurationMs", lastReclaimDurationMs).put("dueShardsSampled", sampled);
+        if (sampled > 0) metrics.put("oldestDueLagMs", oldestLag);
+    }
 
     private ByteString maintenanceRead(RaftGroupId group, ReadKey key) throws Exception {
         var command = RaftClientRequest.newBuilder().setClientId(clientId).setServerId(node.server().getId()).setGroupId(group)
@@ -1285,9 +1444,9 @@ public final class StorageServer implements AutoCloseable {
         return true;
     }
 
-    private ScanPage transactionIndexPage(RaftGroupId group, ByteString prefix, ByteString after, boolean history) throws Exception {
+    private ScanPage transactionIndexPage(RaftGroupId group, ByteString prefix, ByteString after, int limit, boolean history) throws Exception {
         var read = ReadKey.newBuilder().setKey(prefix).setScan(true).setResumeTransactionIndex(true)
-                .setAfterKey(after).setLimit(history ? 256 : 128).setMaxBytes(1024 * 1024).setTransactionSummaries(history).build();
+                .setAfterKey(after).setLimit(limit).setMaxBytes(1024 * 1024).setTransactionSummaries(history).build();
         var page = ScanPage.parseFrom(maintenanceRead(group, read));
         if (!page.getCursorId().isEmpty()) {
             try { maintenanceRead(group, ReadKey.newBuilder().setCloseCursor(true).setCursorId(page.getCursorId()).build()); }
@@ -1296,11 +1455,11 @@ public final class StorageServer implements AutoCloseable {
         return page;
     }
 
-    private boolean advanceTransactionIndex(RaftGroupId group, ByteString key, boolean terminalOnly) throws Exception {
+    private boolean advanceTransactionIndex(RaftGroupId group, ByteString key, boolean terminalOnly, int pages, long deadline) throws Exception {
         ByteString progress = maintenanceGet(group, key);
-        for (int i = 0; i < TRANSACTION_INDEX_PAGES_PER_ROUND && !closed.get(); i++) {
+        for (int i = 0; i < pages && !closed.get() && System.nanoTime() < deadline; i++) {
             if (TransactionEngine.TX_INDEX_COMPLETE.equals(progress)) return true;
-            var page = transactionIndexPage(group, TransactionEngine.TX_PREFIX, progress == null ? ByteString.EMPTY : progress, true);
+            var page = transactionIndexPage(group, TransactionEngine.TX_PREFIX, progress == null ? ByteString.EMPTY : progress, 256, true);
             var batch = StorageGateway.batch("maintenance.tx-index/" + java.util.UUID.randomUUID())
                     .addConditions(StorageGateway.condition(key, progress));
             for (var item : page.getEntriesList()) {
@@ -1318,38 +1477,62 @@ public final class StorageServer implements AutoCloseable {
         return TransactionEngine.TX_INDEX_COMPLETE.equals(progress);
     }
 
-    private void recoverTransactionIndex(RaftGroupId group, ByteString prefix) throws Exception {
-        boolean pending = prefix.equals(TransactionEngine.TX_PENDING_PREFIX);
+    private TransactionMaintenanceJobs.Pass processTransactionIndex(RaftGroupId group, boolean pending, int limit, long deadline) throws Exception {
+        if (closed.get() || System.nanoTime() >= deadline) return new TransactionMaintenanceJobs.Pass(0, 0, 0, 0, true);
+        ByteString prefix = pending ? TransactionEngine.TX_PENDING_PREFIX : TransactionEngine.TX_DUE_PREFIX;
         var key = new MaintenanceIndex(group, prefix);
         var after = transactionPositions.getOrDefault(key, ByteString.EMPTY);
-        var page = transactionIndexPage(group, prefix, after, false);
+        var page = transactionIndexPage(group, prefix, after, limit + 1, false);
         transactionIndexPages.increment();
         long now = System.currentTimeMillis();
+        long cutoff = versions.collectThrough(now);
+        int visited = 0, complete = 0, deferred = 0, failed = 0;
+        boolean more = page.getMore();
         for (var item : page.getEntriesList()) {
-            if (closed.get()) return;
-            if (!pending && Long.parseLong(item.getKey().toStringUtf8().substring(prefix.size(), prefix.size() + 19)) > versions.collectThrough(now)) {
-                transactionPositions.remove(key);
-                return;
+            if (!pending && dueTimestamp(item.getKey()) > cutoff) {
+                more = false;
+                break;
+            }
+            if (closed.get() || System.nanoTime() >= deadline || visited == limit) {
+                more = true;
+                break;
             }
             transactionPositions.put(key, item.getKey());
+            visited++;
             try {
                 String id = item.getValue().toStringUtf8();
                 ByteString raw = maintenanceGet(group, TransactionEngine.transactionKey(id));
                 TransactionRecord record = raw == null ? null : TransactionRecord.parseFrom(raw);
+                boolean handled;
                 if (record == null || pending == record.getFinalized()) {
-                    maintenanceWrite(group, StorageGateway.batch("maintenance.tx-unindex/" + java.util.UUID.randomUUID())
+                    handled = maintenanceWrite(group, StorageGateway.batch("maintenance.tx-unindex/" + java.util.UUID.randomUUID())
                             .addConditions(StorageGateway.condition(item.getKey(), item.getValue()))
                             .addMutations(Mutation.newBuilder().setKey(item.getKey()).setDelete(true)));
                 } else if (pending && TransactionEngine.acquire(id)) {
-                    try { transactions.resume(record); }
+                    try { handled = transactions.resume(record).getFinalized(); }
                     finally { TransactionEngine.release(id); }
-                } else if (!pending) versions.collect(record, now);
+                } else handled = !pending && versions.collect(record, now);
+                if (handled) complete++;
+                else deferred++;
             } catch (Exception ex) {
                 if (ex instanceof InterruptedException interrupted) throw interrupted;
-                org.slf4j.LoggerFactory.getLogger(StorageServer.class).debug("待办事务将在下一次遍历时重试：{}", ex.toString());
+                failed++;
+                log.debug("待办事务将在下一次遍历时重试：{}", ex.toString());
             }
         }
-        if (!page.getMore()) transactionPositions.remove(key);
+        if (!more) transactionPositions.remove(key);
+        if (!pending && !closed.get() && System.nanoTime() < deadline) {
+            var head = transactionIndexPage(group, prefix, ByteString.EMPTY, 1, false);
+            long time = head.getEntriesCount() == 0 ? 0 : dueTimestamp(head.getEntries(0).getKey());
+            dueLag.put(group, new DueLag(time, System.currentTimeMillis()));
+            more |= time > 0 && time <= cutoff;
+        }
+        return new TransactionMaintenanceJobs.Pass(visited, complete, deferred, failed, more);
+    }
+
+    private static long dueTimestamp(ByteString key) {
+        int start = TransactionEngine.TX_DUE_PREFIX.size();
+        return Long.parseLong(key.substring(start, start + 19).toStringUtf8());
     }
 
     private void recoverLegacyTransactions(RaftGroupId groupId) throws Exception {
@@ -1618,6 +1801,7 @@ public final class StorageServer implements AutoCloseable {
         joining.shutdownNow();
         recovery.shutdownNow();
         recoveryWorkers.shutdownNow();
+        reclaim.shutdownNow();
         topologyRecovery.shutdownNow();
         reconfigurations.values().forEach(Reconfiguration::cancel);
         reconfigurers.shutdownNow();
@@ -1635,7 +1819,7 @@ public final class StorageServer implements AutoCloseable {
         boolean workersStopped = true;
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         try {
-            var pools = java.util.List.of(maintenance, recovery, recoveryWorkers, topologyRecovery, topologyWorkers,
+            var pools = java.util.List.of(maintenance, recovery, recoveryWorkers, reclaim, topologyRecovery, topologyWorkers,
                     coordinators, writers, writeParticipants, dataRequests, replicaRequests, metadataRequests,
                     importRequests, opsRequests, metricsRequests, admission);
             for (var pool : pools) {

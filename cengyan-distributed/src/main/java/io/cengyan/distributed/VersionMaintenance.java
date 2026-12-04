@@ -31,8 +31,9 @@ public final class VersionMaintenance {
         this.storage = storage; this.retentionMs = retentionMs; this.readProtectionMs = readProtectionMs;
     }
 
-    public void collect(TransactionRecord transaction, long now) {
-        if (!transaction.getFinalized() || transaction.getDecidedAtMs() <= 0 || transaction.getDecidedAtMs() > collectThrough(now)) return;
+    /** @return whether all referenced versions and the associated due entry were handled */
+    public boolean collect(TransactionRecord transaction, long now) {
+        if (!transaction.getFinalized() || transaction.getDecidedAtMs() <= 0 || transaction.getDecidedAtMs() > collectThrough(now)) return false;
         TransactionRecord onKey = transaction;
         TransactionPlan summary = transaction.getPlan();
         ByteString savedPlan = null;
@@ -46,19 +47,18 @@ public final class VersionMaintenance {
                             .addMutations(Mutation.newBuilder().setKey(TransactionEngine.dueKey(onKey)).setDelete(true));
                     archive(command, onKey);
                     try { storage.write(summary.getGraphId(), summary.getCoordinatorPart(), command.build()); }
-                    catch (ClusterException ex) { if (!ex.code().equals("WRITE_CONFLICT")) throw ex; }
-                    return;
+                    catch (ClusterException ex) { if (ex.code().equals("WRITE_CONFLICT")) return false; throw ex; }
+                    return true;
                 }
                 deleteIfPresent(summary.getGraphId(), summary.getCoordinatorPart(), TransactionEngine.transactionGcKey(summary.getTransactionId()),
                         "transaction.gc.stub/" + summary.getTransactionId());
-                deleteIfPresent(summary.getGraphId(), summary.getCoordinatorPart(), TransactionEngine.dueKey(onKey),
+                return deleteIfPresent(summary.getGraphId(), summary.getCoordinatorPart(), TransactionEngine.dueKey(onKey),
                         "transaction.gc.due.stub/" + summary.getTransactionId());
-                return;
             }
             try { transaction = TransactionRecord.parseFrom(savedPlan); }
             catch (Exception ex) { throw new ClusterException("CORRUPT_DATA", "事务计划损坏", ex); }
             summary = transaction.getPlan();
-            if (!transaction.getFinalized() || summary.getParticipantsCount() == 0) return;
+            if (!transaction.getFinalized() || summary.getParticipantsCount() == 0) return false;
         }
         TransactionPlan plan = summary;
         for (ParticipantPlan participant : plan.getParticipantsList()) {
@@ -70,30 +70,30 @@ public final class VersionMaintenance {
                 VersionedCell cell = parse(encoded);
                 boolean referenced = cell.getVersionsList().stream().anyMatch(version -> version.getTransactionId().equals(plan.getTransactionId()));
                 if (!referenced) continue;
-                if (storage.get(plan.getGraphId(), participant.getPartId(), lock) != null) return;
+                if (storage.get(plan.getGraphId(), participant.getPartId(), lock) != null) return false;
                 int baseline = -1;
                 for (int i = 0; i < cell.getVersionsCount(); i++) {
                     CellVersion version = cell.getVersions(i);
                     if (version.getBaseline() || version.getCommittedAtMs() > 0 && now - version.getCommittedAtMs() >= readProtectionMs) baseline = i;
                     else break;
                 }
-                if (baseline < 0) return;
+                if (baseline < 0) return false;
                 CellVersion latest = cell.getVersions(baseline);
                 var compacted = VersionedCell.newBuilder().addVersions(latest.toBuilder().setBaseline(true).clearTransactionId().clearCoordinatorPart());
                 for (int i = baseline + 1; i < cell.getVersionsCount(); i++) compacted.addVersions(cell.getVersions(i));
-                if (compacted.getVersionsList().stream().anyMatch(version -> version.getTransactionId().equals(plan.getTransactionId()))) return;
+                if (compacted.getVersionsList().stream().anyMatch(version -> version.getTransactionId().equals(plan.getTransactionId()))) return false;
                 var command = StorageGateway.batch("version.compact/" + plan.getTransactionId() + "/" + participant.getPartId() + "/" + digest(key.concat(encoded)))
                         .addConditions(StorageGateway.condition(lock, null)).addConditions(StorageGateway.condition(key, encoded))
                         .addMutations(TransactionEngine.put(key, compacted.build().toByteString()));
                 try { storage.write(plan.getGraphId(), participant.getPartId(), command.build()); }
-                catch (ClusterException ex) { if (ex.code().equals("WRITE_CONFLICT")) return; throw ex; }
+                catch (ClusterException ex) { if (ex.code().equals("WRITE_CONFLICT")) return false; throw ex; }
             }
         }
         // 这里再次确认引用全部消失，再删协调记录，避免中途失败留下无法解释的版本。
         for (ParticipantPlan participant : plan.getParticipantsList()) for (ConditionalMutation change : participant.getChangesList()) {
             if (change.getReadOnly()) continue;
             ByteString encoded = storage.get(plan.getGraphId(), participant.getPartId(), change.getKey());
-            if (encoded != null && parse(encoded).getVersionsList().stream().anyMatch(version -> version.getTransactionId().equals(plan.getTransactionId()))) return;
+            if (encoded != null && parse(encoded).getVersionsList().stream().anyMatch(version -> version.getTransactionId().equals(plan.getTransactionId()))) return false;
         }
         ByteString key = TransactionEngine.transactionKey(plan.getTransactionId());
         ByteString planKey = TransactionEngine.transactionPlanKey(plan.getTransactionId());
@@ -112,7 +112,7 @@ public final class VersionMaintenance {
                 .addMutations(Mutation.newBuilder().setKey(gcKey).setDelete(true));
         command.addMutations(Mutation.newBuilder().setKey(TransactionEngine.dueKey(onKey)).setDelete(true));
         try { storage.write(plan.getGraphId(), plan.getCoordinatorPart(), command.build()); }
-        catch (ClusterException ex) { if (!ex.code().equals("WRITE_CONFLICT")) throw ex; }
+        catch (ClusterException ex) { if (ex.code().equals("WRITE_CONFLICT")) return false; throw ex; }
         // 先去掉对外提交票据，过期 ID 不能继续声明持久可重放；子操作墓碑保守保留。
         ByteString ticket = TransactionEngine.text("requests/" + plan.getTransactionId());
         GraphDefinition graph = new DistributedCatalog(storage).graphs().stream().filter(g -> g.getId() == plan.getGraphId()).findFirst().orElse(null);
@@ -121,6 +121,7 @@ public final class VersionMaintenance {
         ByteString saved = storage.get(ticketGraph, ticketPart, ticket);
         if (saved != null) storage.write(ticketGraph, ticketPart, StorageGateway.batch("request.gc/" + plan.getTransactionId())
                 .addConditions(StorageGateway.condition(ticket, saved)).addMutations(Mutation.newBuilder().setKey(ticket).setDelete(true)).build());
+        return true;
     }
 
     public long collectThrough(long now) { return now - retentionMs - readProtectionMs; }
@@ -142,13 +143,14 @@ public final class VersionMaintenance {
                         .setPlan(plan.toBuilder().clearParticipants()).build().toByteString()))
                 .addMutations(Mutation.newBuilder().setKey(live).setDelete(true));
     }
-    private void deleteIfPresent(long graph, int part, ByteString key, String requestId) {
+    private boolean deleteIfPresent(long graph, int part, ByteString key, String requestId) {
         ByteString saved = storage.get(graph, part, key);
-        if (saved == null) return;
+        if (saved == null) return true;
         try {
             storage.write(graph, part, StorageGateway.batch(requestId).addConditions(StorageGateway.condition(key, saved))
                     .addMutations(Mutation.newBuilder().setKey(key).setDelete(true)).build());
-        } catch (ClusterException ex) { if (!ex.code().equals("WRITE_CONFLICT")) throw ex; }
+        } catch (ClusterException ex) { if (ex.code().equals("WRITE_CONFLICT")) return false; throw ex; }
+        return true;
     }
     private static VersionedCell parse(ByteString bytes) {
         try { return VersionedCell.parseFrom(bytes); } catch (Exception ex) { throw new ClusterException("CORRUPT_DATA", "历史版本损坏", ex); }

@@ -149,6 +149,71 @@ class TransactionRecoveryTest {
             original.forEach((key, value) -> { if (value == null) System.clearProperty(key); else System.setProperty(key, value); });
         }
     }
+    @Test @Timeout(60)
+    void 手动回收只处理指定分片且保留未到期事务() throws Exception {
+        int raft, rpc;
+        try (var a = new ServerSocket(0); var b = new ServerSocket(0)) { raft = a.getLocalPort(); rpc = b.getLocalPort(); }
+        var peer = RaftPeer.newBuilder().setId("s1").setAddress("127.0.0.1:" + raft).setClientAddress("127.0.0.1:" + rpc).build();
+        var config = new StorageConfig("tx-job", "s1", new InetSocketAddress("127.0.0.1", rpc), new InetSocketAddress("127.0.0.1", raft),
+                home, List.of(peer), RaftSettings.defaults(), 8 * 1024 * 1024, 128, 4, 128);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        String flag = "cengyan.indexed_transaction_maintenance";
+        String previous = System.setProperty(flag, "true");
+        try (var server = new StorageServer(config); var storage = new StorageGateway("tx-job", List.of(config.rpcAddress()))) {
+            var graph = new DistributedCatalog(storage).create("job-graph", "Jobs", 2, 1, IdType.INT64, IdType.INT64);
+            long graphId = graph.getId();
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (System.nanoTime() < deadline && maintenanceMetrics(storage, json).path("lastReclaimAtMs").asLong() == 0) Thread.sleep(50);
+            assertTrue(maintenanceMetrics(storage, json).path("lastReclaimAtMs").asLong() > 0);
+            var old = seedDue(storage, graphId, 0, "expired", Duration.ofHours(48));
+            var fresh = seedDue(storage, graphId, 0, "fresh", Duration.ofHours(12));
+            var anotherShard = seedDue(storage, graphId, 1, "other-shard", Duration.ofHours(48));
+            var request = json.createObjectNode().put("graph", "Jobs").put("part", 0);
+            var created = jobRequest(storage, json, TransactionMaintenanceJobs.START, "manual-1", request);
+            assertEquals("QUEUED", created.path("state").asText());
+            assertEquals("manual-1", created.path("id").asText());
+            var statusRequest = json.createObjectNode().put("jobId", "manual-1");
+            com.fasterxml.jackson.databind.JsonNode status;
+            deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            do {
+                status = jobRequest(storage, json, TransactionMaintenanceJobs.STATUS, "", statusRequest);
+                if (Set.of("COMPLETED", "PARTIAL").contains(status.path("state").asText())) break;
+                Thread.sleep(50);
+            } while (System.nanoTime() < deadline);
+            assertEquals("COMPLETED", status.path("state").asText(), status.toString());
+            assertEquals(1, status.path("reclaimed").asInt());
+            assertEquals("COMPLETED", jobRequest(storage, json, TransactionMaintenanceJobs.START, "manual-1", request).path("state").asText());
+            assertNull(storage.get(graphId, 0, TransactionEngine.dueKey(old)));
+            assertNotNull(storage.get(graphId, 0, TransactionEngine.dueKey(fresh)));
+            assertNotNull(storage.get(graphId, 1, TransactionEngine.dueKey(anotherShard)));
+            assertEquals(1, maintenanceMetrics(storage, json).path("reclaimCompleted").asLong());
+        } finally {
+            if (previous == null) System.clearProperty(flag); else System.setProperty(flag, previous);
+        }
+    }
+
+    private static TransactionRecord seedDue(StorageGateway storage, long graph, int part, String id, Duration age) {
+        var plan = TransactionPlan.newBuilder().setGraphId(graph).setCoordinatorPart(part).setTransactionId(id);
+        var record = TransactionRecord.newBuilder().setPlan(plan).setState(TransactionState.COMMITTED).setFinalized(true)
+                .setDecidedAtMs(System.currentTimeMillis() - age.toMillis()).build();
+        storage.write(graph, part, StorageGateway.batch("seed-due/" + id)
+                .addMutations(TransactionEngine.put(TransactionEngine.indexProgressKey(false), TransactionEngine.TX_INDEX_COMPLETE))
+                .addMutations(TransactionEngine.put(TransactionEngine.transactionKey(id), record.toByteString()))
+                .addMutations(TransactionEngine.indexEntry(record)).build());
+        return record;
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode maintenanceMetrics(StorageGateway storage, com.fasterxml.jackson.databind.ObjectMapper json) throws Exception {
+        return json.readTree(storage.call(0, 0, "ops.metrics", "", ByteString.EMPTY, Duration.ofSeconds(5)).getBody().toByteArray())
+                .path("transactionMaintenance");
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode jobRequest(StorageGateway storage, com.fasterxml.jackson.databind.ObjectMapper json,
+            String method, String id, com.fasterxml.jackson.databind.JsonNode body) throws Exception {
+        return json.readTree(storage.call(0, 0, method, id, ByteString.copyFrom(json.writeValueAsBytes(body)), Duration.ofSeconds(5))
+                .getBody().toByteArray()).path("job");
+    }
+
     private static TransactionPlan plan(String id, long graph, ParticipantPlan... participants) {
         return TransactionPlan.newBuilder().setTransactionId(id).setGraphId(graph).setDeadlineMs(System.currentTimeMillis() + 30000)
                 .addAllParticipants(Arrays.asList(participants)).build();

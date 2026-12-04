@@ -90,6 +90,10 @@ public final class ComputeServer implements AutoCloseable {
     private static final Map<String, String> MAINTENANCE_METHODS = Map.of("maintenanceEnter", "metadata.maintenance.enter",
             "maintenanceExit", "metadata.maintenance.exit", "maintenanceStatus", "metadata.maintenance.status",
             "transferMetadataLeader", "metadata.transferLeader");
+    private static final Map<String, String> TRANSACTION_MAINTENANCE = Map.of(
+            "txReclaim", "metadata.txMaintenance.start", "txReclaimStatus", "metadata.txMaintenance.status");
+    private static final java.util.regex.Pattern TRANSACTION_CALL =
+            java.util.regex.Pattern.compile("\\btxReclaim(?:Status)?\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
 
     public ComputeServer(ComputeConfig config) throws Exception {
         this.config = config;
@@ -246,6 +250,7 @@ public final class ComputeServer implements AutoCloseable {
                         if (pending != null) pending.cancel(true);
                         response.complete(pending == null ? JSON.createObjectNode().put("code", "QUERY_CANCELED").put("message", "没有找到该查询") : ok()); return;
                     }
+                    boolean transactionCall = op.equals("execute") && translateTransactionMaintenanceCall(request);
                     // 权限检查（语法错误在这里直接返回）与“是否改数据”分开：后者只用于维护模式禁写和租约。
                     int required = requiredLevel(request);
                     if (callerLevel < required) {
@@ -256,11 +261,28 @@ public final class ComputeServer implements AutoCloseable {
                     if (write && !maintenanceId.isEmpty() && !MAINTENANCE_ALLOWED.contains(op.equals("admin") ? request.path("command").asText() : "")) {
                         throw ClusterMaintenance.rejected();
                     }
-                    if (!op.equals("admin") && membership.draining(config.nodeId())) {
+                    if (!op.equals("admin") && !transactionCall && membership.draining(config.nodeId())) {
                         throw new ClusterException("BUSY", "入口计算节点正在排空，不再接纳新请求");
                     }
-                    if (op.equals("admin")) {
+                    if (op.equals("admin") || transactionCall) {
                         String command = request.path("command").asText();
+                        String transactionMethod = TRANSACTION_MAINTENANCE.get(command);
+                        if (transactionMethod != null) {
+                            String requestId = request.path("requestId").asText(UUID.randomUUID().toString());
+                            if (!requestId.matches("[A-Za-z0-9_-]{1,120}")) throw new ClusterException("INVALID_ARGUMENT", "requestId 格式无效");
+                            var body = JSON.createObjectNode();
+                            for (String field : List.of("graph", "part", "jobId")) {
+                                if (request.has(field)) body.set(field, request.get(field));
+                            }
+                            var answer = storage.call(0, 0, transactionMethod, requestId,
+                                    ByteString.copyFrom(JSON.writeValueAsBytes(body)), Duration.ofSeconds(15));
+                            var job = (ObjectNode) JSON.readTree(answer.getBody().toByteArray());
+                            if (transactionCall) {
+                                job.putArray("columns").add("job");
+                                job.putArray("rows").addArray().add(job.has("job") ? job.get("job") : JSON.createObjectNode().put("state", "IDLE"));
+                            }
+                            response.complete(job); return;
+                        }
                         if (Set.of("addStorage", "addCompute", "setPartCount").contains(command)) {
                             throw new ClusterException("UNSUPPORTED", "旧单机管理命令已移除；新增节点请在目标机器配置角色并启动自动 Join，分片数建图后固定");
                         }
@@ -927,6 +949,7 @@ public final class ComputeServer implements AutoCloseable {
         return TokenAuthority.ADMIN;
     }
     static int statementLevel(Stmt stmt) {
+        if (stmt instanceof Stmt.Call call && transactionMaintenanceCommand(call) != null) return TokenAuthority.ADMIN;
         if (stmt instanceof Stmt.UseQuery use) return statementLevel(use.body());
         if (stmt instanceof Stmt.Composite composite) return Math.max(statementLevel(composite.left()), statementLevel(composite.right()));
         if (stmt instanceof Stmt.Next next) return Math.max(statementLevel(next.left()), statementLevel(next.right()));
@@ -940,6 +963,44 @@ public final class ComputeServer implements AutoCloseable {
             return TokenAuthority.WRITE;
         }
         return TokenAuthority.ADMIN;
+    }
+
+    private static String transactionMaintenanceCommand(Stmt.Call call) {
+        if (call.name().equalsIgnoreCase("cengyan.txReclaim")) return "txReclaim";
+        if (call.name().equalsIgnoreCase("cengyan.txReclaimStatus")) return "txReclaimStatus";
+        return null;
+    }
+
+    private static boolean translateTransactionMaintenanceCall(ObjectNode request) {
+        String query = request.path("query").asText();
+        if (!TRANSACTION_CALL.matcher(query).find()) return false;
+        List<Stmt> statements;
+        try { statements = Gql.parseAll(query); }
+        catch (io.cengyan.parser.ParseException ex) { return false; } // Let the regular path report the syntax error.
+        if (statements.size() != 1 || !(statements.getFirst() instanceof Stmt.Call call)) return false;
+        String command = transactionMaintenanceCommand(call);
+        if (command == null) return false;
+        boolean start = command.equals("txReclaim");
+        var args = call.args();
+        if (call.optional() || !call.yield().isEmpty() || args.size() > (start ? 2 : 1)
+                || start && args.isEmpty() || args.stream().anyMatch(arg -> !arg.name().isEmpty())) {
+            throw new ClusterException("INVALID_ARGUMENT", "请单独调用 cengyan.txReclaim(图名[, 分片编号]) 或 cengyan.txReclaimStatus([任务 ID])");
+        }
+        request.remove(List.of("graph", "part", "jobId"));
+        if (!args.isEmpty()) {
+            if (!(args.getFirst().value() instanceof io.cengyan.parser.Expr.Literal literal) || !(literal.value() instanceof String value)) {
+                throw new ClusterException("INVALID_ARGUMENT", "图名或任务 ID 需要为字符串字面量");
+            }
+            request.put(start ? "graph" : "jobId", value);
+        }
+        if (args.size() == 2) {
+            if (!(args.getLast().value() instanceof io.cengyan.parser.Expr.Literal literal) || !(literal.value() instanceof Long part)) {
+                throw new ClusterException("INVALID_ARGUMENT", "分片编号需要为整数字面量");
+            }
+            request.put("part", part);
+        }
+        request.put("op", "admin").put("command", command);
+        return true;
     }
 
     /**
@@ -1005,7 +1066,8 @@ public final class ComputeServer implements AutoCloseable {
     /** 是否改数据：只用于维护模式禁写和 Schema 租约，不用于权限检查（见 {@link #requiredLevel}）。 */
     private static boolean isWrite(JsonNode request) {
         String op = request.path("op").asText();
-        if (op.equals("admin")) return !Set.of("showNodes", "showMembers", "replicaStatus", "stats", "storage", "computeLoad", "listUsers").contains(request.path("command").asText());
+        if (op.equals("admin")) return !Set.of("showNodes", "showMembers", "replicaStatus", "stats", "storage", "computeLoad", "listUsers",
+                "txReclaimStatus").contains(request.path("command").asText());
         if (op.equals("execute")) {
             try { return Gql.parseAll(request.path("query").asText()).stream().anyMatch(stmt -> !readOnly(stmt)); }
             catch (Exception ex) { return true; }
@@ -1017,6 +1079,7 @@ public final class ComputeServer implements AutoCloseable {
         return (host.contains(":") ? "[" + host + "]" : host) + ":" + endpoint.getPort();
     }
     private static boolean readOnly(Stmt stmt) {
+        if (stmt instanceof Stmt.Call call && "txReclaim".equals(transactionMaintenanceCommand(call))) return false;
         if (stmt instanceof Stmt.UseQuery use) return readOnly(use.body());
         if (stmt instanceof Stmt.Composite composite) return readOnly(composite.left()) && readOnly(composite.right());
         if (stmt instanceof Stmt.Next next) return readOnly(next.left()) && readOnly(next.right());

@@ -202,6 +202,28 @@ class ComputeGqlStandardTest {
             assertEquals(after.path("scopedMatches").asLong() + 3, afterEndpoints.path("scopedMatches").asLong());
             assertEquals(after.path("fullViewScanPages").asLong(), afterEndpoints.path("fullViewScanPages").asLong());
 
+            ok(call(writer, reader, JSON.createObjectNode().put("op", "admin").put("command", "createUser").put("token", token)
+                    .put("user", "reclaim_reader").put("password", "reader-test-123").put("role", "read")));
+            var readerLogin = call(writer, reader, JSON.createObjectNode().put("op", "login").put("user", "reclaim_reader").put("password", "reader-test-123"));
+            ok(readerLogin);
+            var start = "CALL cengyan.txReclaim('企业', 0)";
+            var denied = call(writer, reader, query(readerLogin.path("token").asText(), "", start));
+            assertEquals("FORBIDDEN", denied.path("code").asText(), denied.toString());
+            String oldFlag = System.setProperty("cengyan.indexed_transaction_maintenance", "true");
+            try {
+                JsonNode accepted = call(writer, reader, query(token, "", start));
+                ok(accepted);
+                assertEquals("QUEUED", accepted.path("rows").path(0).path(0).path("state").asText());
+                String id = accepted.path("job").path("id").asText();
+                assertFalse(id.isBlank());
+                var status = call(writer, reader, query(token, "", "CALL cengyan.txReclaimStatus('" + id + "')"));
+                ok(status);
+                assertEquals(id, status.path("rows").path(0).path(0).path("id").asText());
+            } finally {
+                if (oldFlag == null) System.clearProperty("cengyan.indexed_transaction_maintenance");
+                else System.setProperty("cengyan.indexed_transaction_maintenance", oldFlag);
+            }
+
             JsonNode deleted = call(writer, reader, query(token, "企业", "MATCH (b:公司 {id: 'b'}) DETACH DELETE b FINISH"));
             ok(deleted);
             JsonNode left = call(writer, reader, query(token, "企业", "MATCH (n:公司) RETURN count(*) AS n"));

@@ -167,6 +167,7 @@ class ClusterManagerTest {
         assertTrue(props.contains("root_password=db-root-pass"));
         assertTrue(props.contains("compute_members=compute-1@10.0.2.1:19801@10.0.2.1:19800@10.0.2.1:19669"), props);
         assertTrue(file(a, "/opt/cengyan/nodes/compute-1/node.env").contains("JAVA_OPTS=\"-Xms4g -Xmx8g\""));
+        assertTrue(file(a, "/opt/cengyan/nodes/storage-1/node.env").contains("-Dcengyan.indexed_transaction_maintenance=true"));
         assertEquals(new java.net.InetSocketAddress("10.0.2.1", 19669).getPort(), manager.databaseTarget().getPort());
         assertEquals("LAST_NODE", assertThrows(ClusterError.class, () -> manager.removeNode("compute-1", false)).code());
     }
@@ -181,6 +182,7 @@ class ClusterManagerTest {
 
     @Test void configSaveValidatesAndMarksPendingRestart() throws Exception {
         cluster();
+        int initialVersion = manager.state().config().version();
         assertEquals(0, manager.overview().path("pendingRestart").asInt());
         ClusterError bad = assertThrows(ClusterError.class, () -> manager.saveConfig(Map.of(Role.STORAGE, Map.of("write_threads", "0")), Map.of(), ""));
         assertEquals("INVALID_CONFIG", bad.code());
@@ -191,7 +193,7 @@ class ClusterManagerTest {
                 .details().containsKey("COMPUTE.query_memory_bytes"), "单查询内存不能超过节点内存");
 
         ConfigVersion v1 = manager.saveConfig(Map.of(Role.STORAGE, Map.of("write_threads", "16", "admission_threads", "4")), Map.of(), "调大写入线程");
-        assertEquals(1, v1.version());
+        assertEquals(initialVersion + 1, v1.version());
         assertEquals(Map.of("write_threads", "16"), v1.roleDefaults().get(Role.STORAGE), "与默认值相同的项不保存");
         assertEquals(2, manager.overview().path("pendingRestart").asInt(), "两个存储节点待重启，计算节点不受影响");
 
@@ -201,9 +203,9 @@ class ClusterManagerTest {
         assertTrue(rendered.contains("【本节点单独设置】"));
         assertEquals(List.of(new ClusterManager.Change("storage-2", "zone", "", "zone-b")), manager.diff(v1.version(), v2.version()));
 
-        manager.rollback(0);
+        manager.rollback(initialVersion);
         assertEquals(0, manager.overview().path("pendingRestart").asInt(), "回滚到已下发的内容后不再待重启");
-        assertEquals(3, manager.history().getFirst().version());
+        assertEquals(initialVersion + 3, manager.history().getFirst().version());
     }
 
     /** systemctl restart 在假服务器上触发"进程重启"。 */

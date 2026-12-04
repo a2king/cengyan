@@ -9,6 +9,7 @@ import java.nio.file.*;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.UnaryOperator;
 
@@ -40,7 +41,13 @@ public final class ClusterStore {
         Files.createDirectories(historyDir);
         if (Files.exists(stateFile)) state = JSON.readValue(stateFile.toFile(), ClusterState.class);
         else {
-            state = ClusterState.empty("cengyan-" + UUID.randomUUID().toString().substring(0, 8));
+            // Seed the role config only at cluster creation. Updating Studio must preserve existing Storage options.
+            var role = ClusterState.Role.STORAGE;
+            String jvm = ConfigCatalog.load().entry(role, "JAVA_OPTS").orElseThrow().defaultValue();
+            var initial = new ClusterState.ConfigVersion(1, System.currentTimeMillis(), "新集群初始配置",
+                    Map.of(role, Map.of("JAVA_OPTS", jvm + " -Dcengyan.indexed_transaction_maintenance=true")), Map.of());
+            state = ClusterState.empty("cengyan-" + UUID.randomUUID().toString().substring(0, 8)).withConfig(initial);
+            write(historyDir.resolve("v" + initial.version() + ".json"), initial);
             write(stateFile, state);
         }
     }
