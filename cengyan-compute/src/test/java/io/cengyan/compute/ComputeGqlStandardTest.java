@@ -61,6 +61,23 @@ class ComputeGqlStandardTest {
             assertEquals("甲", inserted.path("rows").get(0).get(0).asText(), inserted.toString());
             assertEquals(0.6, inserted.path("rows").get(0).get(1).asDouble(), 1e-9);
 
+            var walkMetrics = query(token, "", "").put("op", "ops.metrics");
+            var beforeWalk = call(writer, reader, walkMetrics).path("transactionReadPaths");
+            var walkCount = call(writer, reader, query(token, "企业", """
+                    MATCH p = (a {id:'a'})-[e:持股]->{1,5}(b:公司) RETURN count(p) AS total"""));
+            ok(walkCount);
+            assertEquals(JSON.readTree("[[1]]"), walkCount.path("rows"));
+            var limited = call(writer, reader, query(token, "企业", "MATCH (n:公司 {id:'missing'}) RETURN n LIMIT 1"));
+            ok(limited);
+            assertTrue(limited.path("rows").isEmpty());
+            var pathRows = call(writer, reader, query(token, "企业", "MATCH p = (a {id:'a'})-[:持股]-{1,2}(b {id:'b'}) RETURN p LIMIT 10"));
+            ok(pathRows);
+            assertEquals(1, pathRows.path("rows").size());
+            var afterWalk = call(writer, reader, walkMetrics).path("transactionReadPaths");
+            assertEquals(beforeWalk.path("scopedWalkCounts").asLong() + 1, afterWalk.path("scopedWalkCounts").asLong());
+            assertEquals(beforeWalk.path("scopedPaths").asLong() + 1, afterWalk.path("scopedPaths").asLong());
+            assertEquals(beforeWalk.path("fullViewScanPages").asLong(), afterWalk.path("fullViewScanPages").asLong());
+
             JsonNode shareholders = call(writer, reader, query(token, "企业", """
                     MATCH p = (s:公司)-[:持股]->{1,7}(t:公司) WHERE id(s) = 'a'
                     LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * coalesce(CAST(rel.比例 AS DOUBLE), 0.0))

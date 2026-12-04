@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /** Compute 端查询协调器：实体访问只经过 Storage，不使用本地 Catalog/RocksDB。 */
 public final class RemoteQueryEngine {
@@ -22,13 +23,24 @@ public final class RemoteQueryEngine {
     private static final LongAdder SCOPED_TRAILS = new LongAdder();
     private static final LongAdder SCOPED_TRAIL_FALLBACKS = new LongAdder();
     private static final LongAdder SCOPED_TRAIL_DECISIONS = new LongAdder();
+    private static final LongAdder SCOPED_WALK_COUNTS = new LongAdder();
+    private static final LongAdder SCOPED_WALK_COUNT_FALLBACKS = new LongAdder();
+    private static final LongAdder SCOPED_PATHS = new LongAdder();
+    private static final LongAdder SCOPED_PATH_FALLBACKS = new LongAdder();
+    private static final LongAdder SCOPED_PATH_BUDGET_FALLBACKS = new LongAdder();
+    private static final LongAdder SCOPED_PATH_VIEW_CHANGED_FALLBACKS = new LongAdder();
 
     public record TransactionReadPaths(long standaloneInserts, long scopedMatches, long scopedFallbacks, long fullViewScanPages,
-                                       long scopedTrails, long scopedTrailFallbacks, long scopedTrailDecisions) { }
+                                       long scopedTrails, long scopedTrailFallbacks, long scopedTrailDecisions,
+                                       long scopedWalkCounts, long scopedWalkCountFallbacks,
+                                       long scopedPaths, long scopedPathFallbacks, long scopedPathBudgetFallbacks,
+                                       long scopedPathViewChangedFallbacks) { }
 
     public static TransactionReadPaths transactionReadPaths() {
         return new TransactionReadPaths(STANDALONE_INSERTS.sum(), SCOPED_MATCHES.sum(), SCOPED_FALLBACKS.sum(),
-                TransactionEngine.fullViewScanPages(), SCOPED_TRAILS.sum(), SCOPED_TRAIL_FALLBACKS.sum(), SCOPED_TRAIL_DECISIONS.sum());
+                TransactionEngine.fullViewScanPages(), SCOPED_TRAILS.sum(), SCOPED_TRAIL_FALLBACKS.sum(), SCOPED_TRAIL_DECISIONS.sum(),
+                SCOPED_WALK_COUNTS.sum(), SCOPED_WALK_COUNT_FALLBACKS.sum(), SCOPED_PATHS.sum(), SCOPED_PATH_FALLBACKS.sum(),
+                SCOPED_PATH_BUDGET_FALLBACKS.sum(), SCOPED_PATH_VIEW_CHANGED_FALLBACKS.sum());
     }
 
     private final DistributedCatalog catalog;
@@ -191,7 +203,7 @@ public final class RemoteQueryEngine {
         // Data-reading children of composite queries still establish/share their normal transaction view.
         if (statement instanceof Stmt.Use) return QueryResult.changed(0);
         if (needsGraph && queryScope == null && incoming == null) {
-            var optimized = tryScopedTrail(graph, statement, params, eval, canceled);
+            var optimized = tryScopedPath(graph, statement, params, eval, canceled);
             if (optimized != null) return optimized;
         }
         boolean insertWithoutScope = queryScope == null && standaloneInsert(statement);
@@ -628,6 +640,13 @@ public final class RemoteQueryEngine {
 
     private static boolean supportsScopedBindings(GraphDefinition graph, Stmt statement, ExprEval eval) {
         if (statement instanceof Stmt.Match match) {
+            if (match.edge() == null) {
+                return !isSingleEntityRead(match, eval) && match.pathVariable() == null
+                        && !subquery(match.where()) && !subquery(match.skip()) && !subquery(match.limit())
+                        && match.items().stream().noneMatch(item -> subquery(item.expr()))
+                        && match.orderBy().stream().noneMatch(sort -> subquery(sort.expr()))
+                        && scopedNode(match.source(), match.where(), graph.getVertexIdType(), eval);
+            }
             return match.pathVariable() == null && match.orderBy().isEmpty()
                     && match.skip() == null && match.limit() == null && !match.distinct()
                     && scopedRelationship(graph, match.source(), match.edge(), match.target(), match.where(), eval)
@@ -709,50 +728,61 @@ public final class RemoteQueryEngine {
                 && ids.stream().allMatch(id -> validEndpointId(id, type));
     }
 
-    private record ScopedTrail(Stmt.NodePat source, Stmt.EdgePat edge, Stmt.NodePat target, Expr filter, HopPruning pruning) { }
+    private static boolean simpleEndpoint(Stmt.NodePat node) {
+        return node.where() == null && (node.label() == null || node.label() instanceof Stmt.Label.One);
+    }
 
-    /** Only one fixed start and one bounded TRAIL pattern, followed by graph-free expressions. */
-    private static ScopedTrail scopedTrail(GraphDefinition graph, Stmt.Select select, ExprEval eval) {
+    private static boolean scopedNode(Stmt.NodePat node, Expr filter, IdType type, ExprEval eval) {
+        try {
+            if (!simpleEndpoint(node) || !endpointIdProperty(node, type, eval)) return false;
+            List<Object> ids = idCandidates(node, filter, eval);
+            return ids != null && ids.stream().allMatch(id -> validEndpointId(id, type));
+        } catch (CengyanException ex) {
+            return false;
+        }
+    }
+
+    private record ScopedPath(Stmt.NodePat source, Stmt.EdgePat edge, Stmt.NodePat target, Expr filter,
+                              Stmt.Pattern pattern, HopPruning pruning, int min, int max) { }
+
+    /** One bounded relationship pattern with fixed starts, followed by graph-free expressions. */
+    private ScopedPath scopedPath(GraphDefinition graph, Stmt.Select select, ExprEval eval) {
         var tail = select.tail();
         if (tail == null || tail.finish() || tailNeedsGraph(tail) || tail.groupBy().stream().anyMatch(RemoteQueryEngine::subquery)
                 || tail.skip() != null && subquery(tail.skip()) || tail.limit() != null && subquery(tail.limit())) return null;
         var clauses = select.clauses();
         if (clauses.isEmpty() || !(clauses.getFirst() instanceof Stmt.Clause.Match match) || match.optional()
-                || match.matchMode() != null || match.patterns().size() != 1) return null;
+                || match.matchMode() != null || match.patterns().size() != 1 || subquery(match.where())) return null;
         for (int i = 1; i < clauses.size(); i++) {
             if (!(clauses.get(i) instanceof Stmt.Clause.Let let) || subquery(let.value())) return null;
         }
         var pattern = match.patterns().getFirst();
         var elements = pattern.elements();
-        if (!"TRAIL".equalsIgnoreCase(pattern.mode()) || pattern.pathVariable() == null || pattern.search() != null
-                || !pattern.union().isEmpty() || elements.size() != 3
+        if (!pattern.union().isEmpty() || elements.size() != 3
                 || !(elements.get(0) instanceof Stmt.Element.Node start)
                 || !(elements.get(1) instanceof Stmt.Element.Rel link)
                 || !(elements.get(2) instanceof Stmt.Element.Node end)) return null;
         var source = start.node();
         var edge = link.edge();
         var target = end.node();
-        if (!simpleTrailNode(source) || !simpleTrailNode(target) || edge.variable() == null
-                || new HashSet<>(List.of(source.variable(), edge.variable(), target.variable(), pattern.pathVariable())).size() != 4
-                || edge.typeName() == null || edge.direction() == Stmt.EdgePat.Direction.ANY || edge.where() != null
-                || edge.rank() != null || !edge.properties().isEmpty() || edge.minHop() == null || edge.maxHop() == null
-                || edge.minHop() < 0 || edge.maxHop() < edge.minHop() || edge.maxHop() > 32) return null;
-        var shape = HopPruning.analyze(match.where(), source.variable(), edge.variable());
-        if (shape == null) return null;
-        Object anchor = eval.eval(shape.startId());
-        if (!(anchor instanceof String || anchor instanceof Number)) return null;
-        var pruning = shape.bind(graph, edge, eval);
-        return pruning == null ? null : new ScopedTrail(source, edge, target, match.where(), pruning);
+        if (!scopedNode(source, match.where(), graph.getVertexIdType(), eval) || !simpleEndpoint(target)
+                || !endpointIdProperty(target, graph.getVertexIdType(), eval) || edge.typeName() == null || edge.where() != null
+                || edge.rank() != null || !edge.properties().isEmpty()) return null;
+        var names = new HashSet<String>();
+        for (String name : Arrays.asList(source.variable(), edge.variable(), target.variable(), pattern.pathVariable())) {
+            if (name != null && !names.add(name)) return null;
+        }
+        int min = edge.minHop() == null ? 1 : edge.minHop();
+        int max = edge.maxHop() == null ? 1 : edge.maxHop();
+        if (min < 0 || max < min || max > 32) return null;
+        var pruning = pattern.search() == null ? hopPruning(graph, source, edge, target, match.where(), eval) : HopPruning.NONE;
+        return new ScopedPath(source, edge, target, match.where(), pattern, pruning, min, max);
     }
 
-    private static boolean simpleTrailNode(Stmt.NodePat node) {
-        return node.variable() != null && node.typeName() != null && node.properties().isEmpty() && node.where() == null
-                && (node.label() == null || node.label() instanceof Stmt.Label.One);
-    }
-
-    private QueryResult tryScopedTrail(GraphDefinition graph, Stmt statement, Map<String, Object> params,
+    private QueryResult tryScopedPath(GraphDefinition graph, Stmt statement, Map<String, Object> params,
                                       ExprEval eval, BooleanSupplier canceled) {
         SpillPathQuery.Column count = null;
+        Stmt original = statement;
         if (statement instanceof Stmt.Next next) {
             if (!next.yield().isEmpty() || !(next.right() instanceof Stmt.Select right) || !right.clauses().isEmpty()) return null;
             count = SpillPathQuery.plainCount(right);
@@ -760,54 +790,76 @@ public final class RemoteQueryEngine {
             statement = next.left();
         }
         if (!(statement instanceof Stmt.Select select)) return null;
-        var trail = scopedTrail(graph, select, eval);
-        if (trail == null) return null;
-        var result = scopedTrailSelect(graph, select, trail, params, eval, canceled);
-        if (count == null) return result;
-        check(canceled);
-        // NEXT counts the rows after the left side's grouping, FILTER, SKIP and LIMIT.
-        return new QueryResult(List.of(count.name()), List.of(List.of((long) result.rows().size())), 0);
+        var path = scopedPath(graph, select, eval);
+        if (path == null) return null;
+        var column = count;
+        return scopedPathSelect(graph, select, path, eval, canceled, () -> {
+            if (column == null) return select(graph, select, params, eval, canceled);
+            var optimized = spill(graph, original, eval, canceled);
+            if (optimized != null) return optimized;
+            var result = select(graph, select, params, eval, canceled);
+            check(canceled);
+            // NEXT counts the rows after the left side's grouping, FILTER, SKIP and LIMIT.
+            return new QueryResult(List.of(column.name()), List.of(List.of((long) result.rows().size())), 0);
+        });
     }
 
-    private QueryResult scopedTrailSelect(GraphDefinition graph, Stmt.Select select, ScopedTrail trail,
-                                          Map<String, Object> params, ExprEval eval, BooleanSupplier canceled) {
+    private QueryResult scopedPathSelect(GraphDefinition graph, Stmt.Select select, ScopedPath path,
+                                         ExprEval eval, BooleanSupplier canceled, Supplier<QueryResult> execute) {
         var scope = data.scopedRead(graph);
         queryScope = scope;
-        List<Map<String, Entity>> rows = null;
+        boolean trail = "TRAIL".equalsIgnoreCase(path.pattern().mode());
+        var spillPlan = SpillPathQuery.plan(select);
+        boolean walkCount = spillPlan != null && spillPlan.pathCount();
         try {
-            if (discoverTrail(graph, trail, eval, canceled)) {
+            if (runScopedProbe(() -> discoverPath(graph, path, eval, canceled))) {
                 scope.freezeScopedDecisions();
                 clearReadCaches();
                 StorageGateway.charge(scope.scopedDecisionBytes());
-                rows = clauses(graph, select.clauses(), params, canceled);
+                var result = execute.get();
+                (trail ? SCOPED_TRAILS : walkCount ? SCOPED_WALK_COUNTS : SCOPED_PATHS).increment();
+                return result;
             }
+            SCOPED_PATH_BUDGET_FALLBACKS.increment();
         } catch (TransactionEngine.ScopedReadChanged ignored) {
             // A version appeared after discovery, or a compensation is still preparing. Restart before projecting any rows.
+            SCOPED_PATH_VIEW_CHANGED_FALLBACKS.increment();
         } finally {
-            SCOPED_TRAIL_DECISIONS.add(scope.scopedDecisionCount());
+            if (trail) SCOPED_TRAIL_DECISIONS.add(scope.scopedDecisionCount());
         }
-        if (rows == null) {
-            SCOPED_TRAIL_FALLBACKS.increment();
-            clearReadCaches();
-            check(canceled);
-            queryScope = data.readScope(graph.getId());
-            return select(graph, select, params, eval, canceled);
-        }
-        SCOPED_TRAILS.increment();
-        return select(rows, select.tail(), eval, canceled);
+        (trail ? SCOPED_TRAIL_FALLBACKS : walkCount ? SCOPED_WALK_COUNT_FALLBACKS : SCOPED_PATH_FALLBACKS).increment();
+        clearReadCaches();
+        check(canceled);
+        queryScope = data.readScope(graph.getId());
+        return execute.get();
     }
 
-    private boolean discoverTrail(GraphDefinition graph, ScopedTrail trail, ExprEval eval, BooleanSupplier canceled) {
-        return runScopedProbe(() -> {
-            var starts = starts(graph, trail.source(), trail.filter(), eval, queryScope);
-            if (starts.isEmpty()) return true;
-            if (starts.size() != 1) return false;
-            Entity start = starts.getFirst();
-            var edge = trail.edge();
-            int min = trail.pruning().minimum(edge.minHop());
-            return walkPathsParallel(graph, edge, trail.target(), Map.of(trail.source().variable(), start),
-                    eval, canceled, "TRAIL", min, edge.maxHop(), start, null, null, null, trail.pruning());
-        });
+    private boolean discoverPath(GraphDefinition graph, ScopedPath path, ExprEval eval, BooleanSupplier canceled) {
+        var starts = starts(graph, path.source(), path.filter(), eval, queryScope);
+        if (starts.isEmpty() || path.pruning().minimum(path.min()) > path.max()) return true;
+        if (breadthFirst(path.pattern(), path.min())) {
+            var ends = pathEndIds(path.target(), path.filter(), eval);
+            for (Entity start : starts) shortestPaths(graph, path.edge(), path.target(), Map.of(), eval, canceled,
+                    start, path.max(), ends, null, null, false);
+            return true;
+        }
+        // Discovery needs the reached vertices and their versions, not the individual path combinations.
+        Set<Value> frontier = new LinkedHashSet<>();
+        for (Entity start : starts) frontier.add(start.getId());
+        for (int depth = 0; depth < path.max() && !frontier.isEmpty(); depth++) {
+            prefetchAdjacent(graph, frontier, path.edge(), queryScope, canceled);
+            var ids = new LinkedHashSet<Value>();
+            for (Value vertex : frontier) {
+                check(canceled);
+                var edges = adjacent(graph, vertex, path.edge(), queryScope);
+                for (Entity edge : path.pruning().filter(depth, edges, () -> check(canceled))) {
+                    ids.add(otherEndpoint(edge, vertex));
+                }
+                QueryMemory.current().observeRows(ids.size(), 2);
+            }
+            frontier = reads.nodes(graph, ids, queryScope).keySet();
+        }
+        return true;
     }
 
     private static boolean runScopedProbe(BooleanSupplier discover) {
@@ -877,6 +929,7 @@ public final class RemoteQueryEngine {
     }
 
     private static boolean subquery(Expr expr) {
+        if (expr == null) return false;
         if (expr instanceof Expr.Exists || expr instanceof Expr.ValueQuery) return true;
         for (Expr child : Expr.children(expr)) if (subquery(child)) return true;
         return false;
@@ -1354,9 +1407,13 @@ public final class RemoteQueryEngine {
         if (plan == null || count != null && plan.pathCount()) return null;
         var pruning = plan.where().bind(graph, plan.edge(), eval);
         if (pruning == null) return null;
-        var operator = new SpillPathQuery(graph, reads, queryScope, traversalThreads, memory,
-                () -> check(canceled), this::entityBody);
+        var operator = pathOperator(graph, queryScope, canceled);
         return operator.execute(plan, pruning, eval, duck.tempDirectory(), parseBudget(duck.maxTempDirectorySize()), count);
+    }
+
+    private SpillPathQuery pathOperator(GraphDefinition graph, TransactionEngine.QueryScope scope, BooleanSupplier canceled) {
+        return new SpillPathQuery(graph, reads, scope, traversalThreads, QueryMemory.current().limit(),
+                () -> check(canceled), this::entityBody);
     }
 
     private QueryResult select(List<Map<String, Entity>> rows, Stmt.Tail tail, ExprEval eval, BooleanSupplier canceled) {
@@ -1460,12 +1517,7 @@ public final class RemoteQueryEngine {
         GroupInfo group = groups.get(rel.edge());
         Stmt.NodePat source = constrain(from.node(), input), target = constrain(to.node(), input);
         List<Entity> starts = starts(graph, source, filter, eval, queryScope);
-        List<Object> targetIds = idCandidates(target, filter, eval);
-        Set<Value> ends = null;
-        if (targetIds != null) {
-            ends = new HashSet<>();
-            for (Object id : targetIds) ends.add(EntityCodec.value(id));
-        }
+        Set<Value> ends = pathEndIds(target, filter, eval);
         int min = rel.edge().minHop() == null ? 1 : rel.edge().minHop();
         int max = rel.edge().maxHop() == null ? 1 : rel.edge().maxHop();
         // 最短路按层搜索，跳数不写上界也会停；枚举所有路径必须有界。
@@ -1477,8 +1529,7 @@ public final class RemoteQueryEngine {
         min = pruning.minimum(min);
         // MATCH 最后仍校验 WHERE。已编译完整谓词时，生成绑定前无需先构造一次完整路径来重复判断。
         Expr pathFilter = pruning == HopPruning.NONE ? filter : null;
-        boolean breadthFirst = group == null && min == 1 && ("ALL_SHORTEST".equals(search) || "ANY_SHORTEST".equals(search)
-                || ("SHORTEST".equals(search) && count == 1));
+        boolean breadthFirst = group == null && breadthFirst(pattern, min);
         List<Map<String, Entity>> output = new ArrayList<>();
         if (count == 0 && search != null && !search.equals("ALL_SHORTEST") && !search.equals("ANY_SHORTEST")) return output;
         for (Entity start : starts) {
@@ -1487,7 +1538,7 @@ public final class RemoteQueryEngine {
             if (!matches(source, start, eval, bound)) continue;
             List<PathFound> paths;
             if (breadthFirst) {
-                paths = shortestPaths(graph, rel.edge(), target, bound, eval, canceled, start, max, ends, filter, pathVariable);
+                paths = shortestPaths(graph, rel.edge(), target, bound, eval, canceled, start, max, ends, filter, pathVariable, true);
             } else {
                 paths = new ArrayList<>();
                 walkPathsParallel(graph, rel.edge(), target, bound, eval, canceled,
@@ -1540,6 +1591,21 @@ public final class RemoteQueryEngine {
         var pruning = shape.bind(graph, edge, eval);
         return pruning == null ? HopPruning.NONE : pruning;
     }
+    private static boolean breadthFirst(Stmt.Pattern pattern, int min) {
+        String search = pattern.search();
+        int count = pattern.searchCount() == null ? 1 : pattern.searchCount();
+        return min == 1 && ("ALL_SHORTEST".equals(search) || "ANY_SHORTEST".equals(search)
+                || "SHORTEST".equals(search) && count == 1);
+    }
+
+    private static Set<Value> pathEndIds(Stmt.NodePat target, Expr filter, ExprEval eval) {
+        List<Object> ids = idCandidates(target, filter, eval);
+        if (ids == null) return null;
+        var ends = new HashSet<Value>();
+        for (Object id : ids) ends.add(EntityCodec.value(id));
+        return ends;
+    }
+
     /** 终点满足节点模式、整条路径满足 WHERE。先查终点，不满足时不必拼路径。 */
     private boolean acceptPath(Stmt.NodePat target, Stmt.EdgePat pattern, Map<String, Entity> initial, ExprEval eval, Expr where,
                                String pathVariable, List<Entity> vertices, List<Entity> edges) {
@@ -1561,7 +1627,7 @@ public final class RemoteQueryEngine {
      */
     private List<PathFound> shortestPaths(GraphDefinition graph, Stmt.EdgePat pattern, Stmt.NodePat target, Map<String, Entity> initial,
                                           ExprEval eval, BooleanSupplier canceled, Entity start, int max, Set<Value> ends,
-                                          Expr where, String pathVariable) {
+                                          Expr where, String pathVariable, boolean collectPaths) {
         record Step(Entity edge, Value from) { }
         Map<Value, Integer> depth = new HashMap<>();
         Map<Value, Entity> vertices = new HashMap<>();
@@ -1571,9 +1637,7 @@ public final class RemoteQueryEngine {
         vertices.put(start.getId(), start);
         List<Value> frontier = List.of(start.getId());
         for (int hop = 1; hop <= max && !frontier.isEmpty(); hop++) {
-            List<PathFound> frontierStates = frontier.stream()
-                    .map(id -> new PathFound(List.of(vertices.get(id)), List.of())).toList();
-            prefetchAdjacent(graph, frontierStates, pattern, queryScope, canceled);
+            prefetchAdjacent(graph, frontier, pattern, queryScope, canceled);
             List<Value> next = new ArrayList<>();
             LinkedHashSet<Value> targetIds = new LinkedHashSet<>();
             Map<Value, List<Entity>> edgesByVertex = new LinkedHashMap<>();
@@ -1597,11 +1661,13 @@ public final class RemoteQueryEngine {
                         Entity vertex = prefetchedNodes.get(other);
                         if (vertex == null) continue;
                         depth.put(other, hop);
-                        vertices.put(other, vertex);
                         next.add(other);
-                        order.add(other);
+                        if (collectPaths) {
+                            vertices.put(other, vertex);
+                            order.add(other);
+                        }
                     }
-                    previous.computeIfAbsent(other, ignored -> new ArrayList<>()).add(new Step(edge, current));
+                    if (collectPaths) previous.computeIfAbsent(other, ignored -> new ArrayList<>()).add(new Step(edge, current));
                 }
             }
             QueryMemory.current().observeRows(depth.size(), 4);
@@ -1649,7 +1715,7 @@ public final class RemoteQueryEngine {
      */
     private static boolean isSingleEntityRead(Stmt statement, ExprEval eval) {
         if (!(statement instanceof Stmt.Match match) || match.edge() != null || match.target() != null
-                || match.pathVariable() != null || match.where() != null || match.skip() != null || match.limit() != null
+                || match.pathVariable() != null || match.where() != null || subquery(match.skip()) || subquery(match.limit())
                 || match.distinct() || !match.orderBy().isEmpty() || match.items().size() != 1) return false;
         var source = match.source();
         if (source.typeName() == null || source.typeName().isBlank() || source.where() != null
@@ -1751,18 +1817,15 @@ public final class RemoteQueryEngine {
      * 按层展开路径。Storage 读取在同一层内并行预取，路径过滤和路径对象构造仍由当前查询线程按父路径顺序完成。
      * 这样不会让 ExprEval、scalarValues 或结果列表跨线程共享，同时保持同一跳路径的稳定顺序。
      */
-    private boolean walkPathsParallel(GraphDefinition graph, Stmt.EdgePat pattern, Stmt.NodePat target,
+    private void walkPathsParallel(GraphDefinition graph, Stmt.EdgePat pattern, Stmt.NodePat target,
                                    Map<String, Entity> initial, ExprEval eval, BooleanSupplier canceled, String mode,
                                    int min, int max, Entity start, List<PathFound> found, Expr where, String pathVariable,
                                    HopPruning pruning) {
-        if (min > max) return true;
-        // Discovery only needs to visit the frontier. Leave room in the query budget for the conclusive read.
-        long untouched = found == null ? Math.max(1, Math.min(100_000, QueryMemory.current().limit() / 512)) : Long.MAX_VALUE;
+        if (min > max) return;
         List<PathFound> frontier = List.of(new PathFound(List.of(start), List.of()));
         for (int depth = 0; depth <= max && !frontier.isEmpty(); depth++) {
             check(canceled);
-            if (found == null) untouched -= frontier.size();
-            else for (PathFound state : frontier) {
+            for (PathFound state : frontier) {
                 if (state.edges().size() >= min) {
                     if (acceptPath(target, pattern, initial, eval, where, pathVariable, state.vertices(), state.edges())) {
                         if (found.size() >= 100000) {
@@ -1773,7 +1836,9 @@ public final class RemoteQueryEngine {
                 }
             }
             if (depth == max) break;
-            prefetchAdjacent(graph, frontier, pattern, queryScope, canceled);
+            Set<Value> frontierIds = new LinkedHashSet<>();
+            for (PathFound state : frontier) frontierIds.add(state.vertices().getLast().getId());
+            prefetchAdjacent(graph, frontierIds, pattern, queryScope, canceled);
             List<List<Entity>> edgesByState = new ArrayList<>(frontier.size());
             LinkedHashSet<Value> targetIds = new LinkedHashSet<>();
             Map<Value, List<Entity>> filtered = pruning.active(depth) ? new HashMap<>() : null;
@@ -1813,7 +1878,6 @@ public final class RemoteQueryEngine {
                     if (repeated && mode.equalsIgnoreCase("SIMPLE") && !id.equals(state.vertices().getFirst().getId())) continue;
                     Entity other = prefetchedNodes.get(id);
                     if (other == null || !edgeAccept(pattern, edge, eval, initial, current, other)) continue;
-                    if (found == null && next.size() >= untouched) return false;
                     List<Entity> vertices = new ArrayList<>(state.vertices());
                     List<Entity> edges = new ArrayList<>(state.edges());
                     vertices.add(other); edges.add(edge);
@@ -1826,11 +1890,10 @@ public final class RemoteQueryEngine {
             QueryMemory.current().observeRows(next.size(), Math.max(2, (depth + 2) * 2));
             frontier = next;
         }
-        return true;
     }
 
     /** 只在协调线程写 adjacencyCache，Storage 读取任务不接触查询表达式和路径结果状态。 */
-    private void prefetchAdjacent(GraphDefinition graph, List<PathFound> frontier, Stmt.EdgePat pattern,
+    private void prefetchAdjacent(GraphDefinition graph, Collection<Value> vertices, Stmt.EdgePat pattern,
                                   TransactionEngine.QueryScope scope, BooleanSupplier canceled) {
         record BatchKey(boolean out, String type) { }
         Map<BatchKey, LinkedHashSet<Value>> batches = new LinkedHashMap<>();
@@ -1839,8 +1902,7 @@ public final class RemoteQueryEngine {
                 ? List.of(types.isEmpty() ? "" : types.getFirst()) : types;
         List<Boolean> directions = pattern.direction() == Stmt.EdgePat.Direction.OUT ? List.of(true)
                 : pattern.direction() == Stmt.EdgePat.Direction.IN ? List.of(false) : List.of(true, false);
-        for (PathFound state : frontier) {
-            Value vertex = state.vertices().getLast().getId();
+        for (Value vertex : vertices) {
             for (boolean out : directions) for (String type : edgeTypes) {
                 AdjacencyKey key = new AdjacencyKey(vertex, out, type);
                 if (!adjacencyCache.containsKey(key)) batches.computeIfAbsent(new BatchKey(out, type), ignored -> new LinkedHashSet<>()).add(vertex);

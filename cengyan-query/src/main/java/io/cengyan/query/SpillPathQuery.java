@@ -43,22 +43,25 @@ final class SpillPathQuery {
         var start = from.node();
         var end = to.node();
         var edge = link.edge();
+        Expr inlineId = inlineStartId(start);
         if (start.variable() == null || start.variable().equals(end.variable())
-                || !simpleNode(start) || !simpleNode(end) || edge.typeName() == null
+                || !simpleNode(start) && inlineId == null || !simpleNode(end) || edge.typeName() == null
                 || edge.direction() == Stmt.EdgePat.Direction.ANY || edge.where() != null
                 || !edge.properties().isEmpty() || edge.rank() != null
                 || edge.variable() != null && (edge.variable().equals(start.variable()) || edge.variable().equals(end.variable()))
                 || pattern.pathVariable() != null && (pattern.pathVariable().equals(start.variable())
                     || pattern.pathVariable().equals(end.variable()) || pattern.pathVariable().equals(edge.variable()))) return null;
-        var where = HopPruning.analyze(match.where(), start.variable(), edge.variable());
+        if (inlineId != null && match.where() != null) return null;
+        var where = inlineId == null ? HopPruning.analyze(match.where(), start.variable(), edge.variable())
+                : new HopPruning.Shape(inlineId, List.of());
         int min = edge.minHop() == null ? 1 : edge.minHop();
         int max = edge.maxHop() == null ? 1 : edge.maxHop();
         if (where == null || min < 0 || max < min || max > 32) return null;
-        var count = plainCount(select);
+        var count = plainCount(select, pattern.pathVariable());
         if (select.clauses().size() == 1 && count != null) {
             return new Plan(start, end, edge, where, min, max, null, tail, List.of(count), List.of(), true);
         }
-        if (end.variable() == null) return null;
+        if (inlineId != null || end.variable() == null) return null;
         String path = pattern.pathVariable();
         Stmt.Clause.Let let = null;
         Weight weight = null;
@@ -100,12 +103,18 @@ final class SpillPathQuery {
     }
 
     static Column plainCount(Stmt statement) {
+        return plainCount(statement, null);
+    }
+
+    private static Column plainCount(Stmt statement, String path) {
         if (!(statement instanceof Stmt.Select select)) return null;
         var tail = select.tail();
         if (tail == null || tail.distinct() || tail.star() || tail.finish() || tail.items().size() != 1
                 || !tail.groupBy().isEmpty() || tail.postFilter() != null || !tail.orderBy().isEmpty()
-                || tail.skip() != null || tail.limit() != null || !countStar(tail.items().getFirst().expr())) return null;
-        return new Column(columnName(tail.items().getFirst()), Output.COUNT);
+                || tail.skip() != null || tail.limit() != null) return null;
+        var item = tail.items().getFirst();
+        if (!countStar(item.expr()) && (path == null || !call(item.expr(), "count", path))) return null;
+        return new Column(columnName(item), Output.COUNT);
     }
 
     private static String columnName(Stmt.Item item) { return item.alias() == null ? item.text() : item.alias(); }
@@ -124,6 +133,13 @@ final class SpillPathQuery {
     private static boolean simpleNode(Stmt.NodePat node) {
         return node.where() == null && node.properties().isEmpty()
                 && (node.label() == null || node.label() instanceof Stmt.Label.One);
+    }
+
+    private static Expr inlineStartId(Stmt.NodePat node) {
+        if (node.where() != null || node.label() != null && !(node.label() instanceof Stmt.Label.One)
+                || node.properties().size() != 1) return null;
+        var prop = node.properties().getFirst();
+        return prop.name().equals("id") && constant(prop.value()) ? prop.value() : null;
     }
 
     private static boolean constant(Expr expr) { return expr instanceof Expr.Literal || expr instanceof Expr.Param; }

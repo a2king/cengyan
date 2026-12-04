@@ -192,10 +192,106 @@ class ScopedRelationshipQueryTest {
             assertEquals(2, optimized.rows().size());
             assertEquals(0, fixture.transactionScans);
             assertEquals(2, fixture.transactionPointReads);
-            var legacy = execute(fixture, "trail-global", TRAIL.replace("LET path_conprop", "AND 1 = 1\nLET path_conprop"), params);
+            var legacy = execute(fixture, "trail-global", "FOR unused IN [1]\n" + TRAIL, params);
             assertEquals(legacy.columns(), optimized.columns());
             assertEquals(legacy.rows(), optimized.rows());
             assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+        }
+    }
+
+    @Test void boundedWalkCountsPathBindingsWithoutScanningUnrelatedTransactions() throws Exception {
+        try (var fixture = new Fixture()) {
+            var person = EntityCodec.value("person");
+            fixture.addNode(person, "person");
+            fixture.addRelationship("inv_skr", "ab1", fixture.source, fixture.target);
+            fixture.addRelationship("inv_skr", "ab2", fixture.source, fixture.target);
+            fixture.addRelationship("inv_skr", "ap", fixture.source, person);
+            fixture.addRelationship("inv_skr", "ba", fixture.target, fixture.source);
+            fixture.addRelationship("inv_skr", "bp", fixture.target, person);
+            for (int i = 0; i < 2048; i++) fixture.putDecision(i % 64, "walk-unrelated-" + i, TransactionState.COMMITTED);
+            String match = "MATCH p = (v1 {id: $id})-[e:inv_skr]->{1,5}(v2:person)";
+            var params = Map.<String, Object>of("id", "a");
+            var result = execute(fixture, "walk-count", match + " RETURN count(p) AS total", params);
+            assertEquals(new QueryResult(List.of("total"), List.of(List.of(13L)), 0), result);
+            assertEquals(result, execute(fixture, "walk-star", match + " RETURN count(*) AS total", params));
+            assertEquals(result, execute(fixture, "walk-where", match.replace(" {id: $id}", "")
+                    + " WHERE id(v1) = $id RETURN count(p) AS total", params));
+            assertEquals(List.of(List.of(0L)), execute(fixture, "walk-missing", match + " RETURN count(p) AS total",
+                    Map.of("id", "missing")).rows());
+            assertEquals(0, fixture.transactionScans);
+            assertEquals(result, execute(fixture, "walk-general", "FOR unused IN [1] " + match + " RETURN count(p) AS total", params));
+            assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+        }
+    }
+
+    @Test void boundedWalkRestartsIfAConcurrentEdgeIntroducesAnUnseenTransaction() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.beforeSecondAdjacencyRead = () -> fixture.addVersionedEdge("walk-race", TransactionState.COMMITTED, false);
+            var gql = "MATCH p = (a {id:'a'})-[e:inv_skr]->{1,3}(b:org) RETURN count(p)";
+            assertEquals(List.of(List.of(1L)), execute(fixture, "walk-race", gql, Map.of()).rows());
+            assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
+        }
+    }
+
+    @Test void fixedEndpointRegressionQueriesAgreeWithTheGeneralView() throws Exception {
+        try (var fixture = new Fixture()) {
+            var person = EntityCodec.value("p");
+            fixture.addNode(person, "person");
+            fixture.addVersionedEdge("regression-ab", TransactionState.COMMITTED, false);
+            var base = fixture.edge("weight");
+            fixture.putVersionedEdge(base.toBuilder().setId(EntityCodec.value("bp"))
+                    .setSource(fixture.target).setTarget(person).build(), "regression-bp", TransactionState.COMMITTED, false);
+            fixture.putVersionedEdge(base.toBuilder().setId(EntityCodec.value("ap"))
+                    .setTarget(person).build(), "regression-ap", TransactionState.COMMITTED, false);
+            fixture.putVersionedEdge(base.toBuilder().setId(EntityCodec.value("ap-parallel"))
+                    .setTarget(person).build(), "regression-ap-parallel", TransactionState.COMMITTED, false);
+            for (int i = 0; i < 2048; i++) fixture.putDecision(i % 64, "regression-unrelated-" + i, TransactionState.COMMITTED);
+
+            String weight = " LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * rel.conprop) ";
+            String details = "collect_list(nodes(p)) AS nodes, collect_list(relationships(p)) AS edges";
+            List<String> queries = List.of(
+                    "MATCH p = (s:org {id:'a'})-[:inv_skr]->{1,10}(t) RETURN p",
+                    "MATCH p = (s:org {id:'b'})<-[e:inv_skr]-{1,10}(t:org)" + weight
+                            + "RETURN t AS end_node, sum(w) AS total FILTER total > 0.5",
+                    TRAIL,
+                    "MATCH p = (s {id:'p'})-[:inv_skr]-{1,3}(t {id:'a'}) RETURN p LIMIT 50",
+                    "MATCH p = (s:org {id:'a'})-[:inv_skr]->{1,6}(t)" + weight
+                            + "RETURN id(t) AS end_id, " + details + ", sum(w) AS total GROUP BY id(t) FILTER total >= 0.25 LIMIT 10000",
+                    "MATCH p = (s:org {id:'a'})-[e:inv_skr]->{1,10}(t:person)" + weight
+                            + "RETURN s AS start_node, t AS end_node, " + details + ", sum(w) AS total GROUP BY t FILTER total >= 0.25 ORDER BY total DESC",
+                    "MATCH p = (s:person)<-[e:inv_skr]-{1,5}(t:org) WHERE id(s) IN ('p')" + weight
+                            + "RETURN t AS end_node, id(t) AS end_id, " + details + ", sum(w) AS total FILTER total >= 0.5 ORDER BY total DESC, end_id ASC",
+                    "MATCH p = ALL SHORTEST TRAIL (s)-[:inv_skr]-{1,5}(t) WHERE s.id IN ['p'] AND t.id IN ['a', 'b'] RETURN p",
+                    "MATCH p = (s:org)<-[e:inv_skr]-{1,7}(t:org) WHERE id(s) = 'b'"
+                            + weight.replace("rel.conprop)", "coalesce(rel.conprop, 0.0))")
+                            + "RETURN s AS start_node, t AS end_node, " + details + ", sum(w) AS total GROUP BY start_node, end_node FILTER total >= 0.5 ORDER BY total DESC SKIP 0 LIMIT 1000",
+                    "MATCH p = TRAIL (v)-[e:inv_skr]->{1,5}(t:person) WHERE id(v) = 'a' RETURN count(p) AS total");
+            for (int i = 0; i < queries.size(); i++) {
+                int before = fixture.transactionScans;
+                var scoped = execute(fixture, "sample-" + i, queries.get(i), Map.of("id", "b"));
+                assertFalse(scoped.rows().isEmpty(), queries.get(i));
+                if (queries.get(i).contains("ALL SHORTEST")) assertEquals(3, scoped.rows().size());
+                assertEquals(before, fixture.transactionScans, queries.get(i));
+                var general = execute(fixture, "general-" + i, "FOR unused IN [1] " + queries.get(i), Map.of("id", "b"));
+                assertEquals(general, scoped, queries.get(i));
+                assertEquals(before + fixture.graph.getPartitions(), fixture.transactionScans, queries.get(i));
+            }
+        }
+    }
+
+    @Test void fixedPointWithPaginationKeepsItsTargetedRead() throws Exception {
+        try (var fixture = new Fixture()) {
+            for (String id : List.of("a", "missing")) {
+                var params = Map.<String, Object>of("id", id);
+                String pattern = "MATCH (n:org {id:$id}) RETURN n";
+                var simple = execute(fixture, "point-" + id, pattern, params);
+                assertEquals(id.equals("a") ? 1 : 0, simple.rows().size());
+                assertEquals(simple, execute(fixture, "point-limit-" + id, pattern + " LIMIT 1", params));
+                var scalar = execute(fixture, "point-untyped-" + id,
+                        "MATCH (n) WHERE id(n) = $id RETURN id(n) AS found LIMIT 1", params);
+                assertEquals(id.equals("a") ? List.of(List.of(id)) : List.of(), scalar.rows());
+            }
+            assertEquals(0, fixture.transactionScans);
         }
     }
 
@@ -221,7 +317,7 @@ class ScopedRelationshipQueryTest {
             assertEquals(List.of(List.of(0L)), execute(fixture, "trail-count-paginated", left + "SKIP 1 LIMIT 10 NEXT RETURN count(*)", params).rows());
             assertEquals(List.of(List.of(0L)), execute(fixture, "trail-count-empty", left + "NEXT RETURN count(*)", Map.of("id", "missing")).rows());
             assertEquals(0, fixture.transactionScans);
-            var legacy = execute(fixture, "trail-count-legacy", left.replace("LET path_conprop", "AND 1 = 1\nLET path_conprop")
+            var legacy = execute(fixture, "trail-count-legacy", "FOR unused IN [1]\n" + left
                     + "NEXT RETURN count(*)", params);
             assertEquals(legacy, result);
             assertEquals(fixture.graph.getPartitions(), fixture.transactionScans);
@@ -279,6 +375,8 @@ class ScopedRelationshipQueryTest {
                 .setSchemaVersion(1).setVertexIdType(IdType.STRING).setVertexIdLength(64).setEdgeIdType(IdType.STRING).setEdgeIdLength(64)
                 .addTypes(TypeDefinition.newBuilder().setName("org").setId(1).setNode(true)
                         .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true)))
+                .addTypes(TypeDefinition.newBuilder().setName("person").setId(2).setNode(true)
+                        .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true)))
                 .addTypes(TypeDefinition.newBuilder().setName("inv_skr").setId(1)
                         .addProperties(PropertyDefinition.newBuilder().setName("name").setType("STRING").setNullable(true))
                         .addProperties(PropertyDefinition.newBuilder().setName("conprop").setType("DOUBLE").setNullable(true)))
@@ -312,7 +410,11 @@ class ScopedRelationshipQueryTest {
         }
 
         void addNode(Value id) {
-            var node = Entity.newBuilder().setNode(true).setType("org").setId(id).setState("ACTIVE").putProperties("name", id).build();
+            addNode(id, "org");
+        }
+
+        void addNode(Value id, String type) {
+            var node = Entity.newBuilder().setNode(true).setType(type).setId(id).setState("ACTIVE").putProperties("name", id).build();
             var cell = baseline(node.toByteString());
             values.put(new Address(graph.getId(), EntityCodec.part(true, id, graph), EntityCodec.key(node, graph)), cell);
             values.put(new Address(graph.getId(), EntityCodec.part(true, id, graph), EntityCodec.directoryKey(id, graph)), cell);
