@@ -258,6 +258,26 @@ class RemoteTraversalTest {
             + "AND (e[1] IS NULL OR e[1].conprop > 0.2) AND (e[2] IS NULL OR e[2].conprop > 0.5) "
             + "AND (e[3] IS NULL OR e[3].conprop > 0.5) ";
 
+    @Test
+    void trail允许回到同一顶点但不能重复同一条边() throws Exception {
+        var graph = new Graph().node("s", "org").node("a", "org").node("p", "person")
+                .inv("s", "a", 0.5).inv("a", "s", 0.5).inv("a", "p", 0.5);
+        for (int hops : List.of(5, 10)) {
+            String match = "MATCH p = %s (s)-[e:inv]->{1,%d}(t:person) WHERE id(s) = 's' ";
+            String count = "RETURN count(p) AS total";
+            assertEquals(List.of(List.of(1L)), run(engine(graph), match.formatted("TRAIL", hops) + count).rows());
+            assertEquals(List.of(List.of((long) hops / 2)), run(engine(graph), match.formatted("WALK", hops) + count).rows());
+        }
+        graph.inv("s", "p", 0.5);
+        String grouped = """
+                MATCH p = TRAIL (s)-[e:inv]->{1,10}(t:person) WHERE id(s) = 's'
+                LET w = REDUCE(acc = 1.0, rel IN relationships(p) | acc * rel.conprop)
+                RETURN id(t) AS target, collect_list(size(relationships(p))) AS lengths, sum(w) AS total
+                GROUP BY target FILTER total >= 0.25 ORDER BY total DESC
+                """;
+        assertEquals(List.of(List.of("p", List.of(1L, 2L, 3L), 0.875)), run(engine(graph), grouped).rows());
+    }
+
     private static Graph graphWithPrunedBranches() {
         var graph = new Graph();
         for (String id : List.of("s", "a", "b", "c", "d", "f", "weak1", "weak2", "missing", "weak3", "weak4", "tail")) {

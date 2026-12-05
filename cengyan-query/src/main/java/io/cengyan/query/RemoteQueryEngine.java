@@ -1823,6 +1823,9 @@ public final class RemoteQueryEngine {
                                    int min, int max, Entity start, List<PathFound> found, Expr where, String pathVariable,
                                    HopPruning pruning) {
         if (min > max) return;
+        boolean trail = mode.equalsIgnoreCase("TRAIL");
+        boolean simple = mode.equalsIgnoreCase("SIMPLE");
+        boolean acyclic = mode.equalsIgnoreCase("ACYCLIC");
         List<PathFound> frontier = List.of(new PathFound(List.of(start), List.of()));
         for (int depth = 0; depth <= max && !frontier.isEmpty(); depth++) {
             check(canceled);
@@ -1838,45 +1841,33 @@ public final class RemoteQueryEngine {
             }
             if (depth == max) break;
             Set<Value> frontierIds = new LinkedHashSet<>();
-            for (PathFound state : frontier) frontierIds.add(state.vertices().getLast().getId());
-            prefetchAdjacent(graph, frontierIds, pattern, queryScope, canceled);
-            List<List<Entity>> edgesByState = new ArrayList<>(frontier.size());
-            LinkedHashSet<Value> targetIds = new LinkedHashSet<>();
-            Map<Value, List<Entity>> filtered = pruning.active(depth) ? new HashMap<>() : null;
-            int step = depth;
             for (PathFound state : frontier) {
-                Entity current = state.vertices().getLast();
-                if (mode.equalsIgnoreCase("SIMPLE") && state.vertices().size() > 1
-                        && current.getId().equals(state.vertices().getFirst().getId())) {
-                    edgesByState.add(List.of());
-                    continue;
+                if (!simple || depth == 0 || !state.vertices().getLast().getId().equals(start.getId())) {
+                    frontierIds.add(state.vertices().getLast().getId());
                 }
-                List<Entity> edges = filtered == null ? adjacent(graph, current.getId(), pattern, queryScope)
-                        : filtered.computeIfAbsent(current.getId(), id -> pruning.filter(step,
-                                adjacent(graph, id, pattern, queryScope), () -> check(canceled)));
-                edgesByState.add(edges);
+            }
+            prefetchAdjacent(graph, frontierIds, pattern, queryScope, canceled);
+            Map<Value, List<Entity>> edgesByVertex = new HashMap<>();
+            LinkedHashSet<Value> targetIds = new LinkedHashSet<>();
+            for (Value vertex : frontierIds) {
+                check(canceled);
+                List<Entity> edges = pruning.filter(depth, adjacent(graph, vertex, pattern, queryScope), () -> check(canceled));
+                edgesByVertex.put(vertex, edges);
                 for (Entity edge : edges) {
-                    Value id = edge.getSource().equals(current.getId()) ? edge.getTarget() : edge.getSource();
-                    targetIds.add(id);
+                    targetIds.add(otherEndpoint(edge, vertex));
                 }
             }
             Map<Value, Entity> prefetchedNodes = reads.nodes(graph, targetIds, queryScope);
+            Map<Entity, String> edgeIdentities = trail ? new IdentityHashMap<>() : Map.of();
             List<PathFound> next = new ArrayList<>();
-            for (int stateIndex = 0; stateIndex < frontier.size(); stateIndex++) {
-                PathFound state = frontier.get(stateIndex);
+            for (PathFound state : frontier) {
                 check(canceled);
                 Entity current = state.vertices().getLast();
-                if (mode.equalsIgnoreCase("SIMPLE") && state.vertices().size() > 1
-                        && current.getId().equals(state.vertices().getFirst().getId())) {
-                    continue;
-                }
-                for (Entity edge : edgesByState.get(stateIndex)) {
-                    if (mode.equalsIgnoreCase("TRAIL") && state.edges().stream()
-                            .anyMatch(existing -> identity(existing).equals(identity(edge)))) continue;
-                    Value id = edge.getSource().equals(current.getId()) ? edge.getTarget() : edge.getSource();
-                    boolean repeated = state.vertices().stream().anyMatch(vertex -> vertex.getId().equals(id));
-                    if (repeated && mode.equalsIgnoreCase("ACYCLIC")) continue;
-                    if (repeated && mode.equalsIgnoreCase("SIMPLE") && !id.equals(state.vertices().getFirst().getId())) continue;
+                for (Entity edge : edgesByVertex.getOrDefault(current.getId(), List.of())) {
+                    if (trail && repeatsEdge(state.edges(), edge, edgeIdentities)) continue;
+                    Value id = otherEndpoint(edge, current.getId());
+                    if ((acyclic || simple && !id.equals(start.getId()))
+                            && state.vertices().stream().anyMatch(vertex -> vertex.getId().equals(id))) continue;
                     Entity other = prefetchedNodes.get(id);
                     if (other == null || !edgeAccept(pattern, edge, eval, initial, current, other)) continue;
                     List<Entity> vertices = new ArrayList<>(state.vertices());
@@ -1891,6 +1882,15 @@ public final class RemoteQueryEngine {
             QueryMemory.current().observeRows(next.size(), Math.max(2, (depth + 2) * 2));
             frontier = next;
         }
+    }
+
+    private static boolean repeatsEdge(List<Entity> path, Entity edge, Map<Entity, String> identities) {
+        if (path.isEmpty()) return false;
+        String candidate = identities.computeIfAbsent(edge, RemoteQueryEngine::identity);
+        for (Entity used : path) {
+            if (candidate.equals(identities.computeIfAbsent(used, RemoteQueryEngine::identity))) return true;
+        }
+        return false;
     }
 
     /** 只在协调线程写 adjacencyCache，Storage 读取任务不接触查询表达式和路径结果状态。 */
